@@ -28,7 +28,7 @@ import pandas as pd
 from baselines.heuristic.baseline_ga import GeneticAlgorithmScheduler
 from utils.visualization import plot_gantt
 import random
-from sil_buffer import SILBuffer
+from utils.vector_env import VectorEnv
 
 # 设置全局随机种子
 def set_seed(seed=42):
@@ -199,7 +199,13 @@ def train(args):
         # [Dataset Pool] 训练环境：直接投喂整个多图混合训练集目录
         train_dir = getattr(configs, 'train_data_path_or_dir', data_path)
         print(f"训练图纸池 (Dataset Pool): {train_dir}")
-        env = AirLineEnv_Graph(data_path_or_dir=train_dir, seed=42)
+        
+        num_envs = getattr(configs, 'num_envs', 4) # DPPO 并行数量
+        print(f"初始化 DPPO 向量化环境，并行数量: {num_envs}")
+        def make_env(i):
+            return AirLineEnv_Graph(data_path_or_dir=train_dir, seed=42 + i)
+        vec_env = VectorEnv(make_env, num_envs=num_envs)
+        env = vec_env.envs[0] # 保留一个env引用用于 fallback 和 属性查询
         
         # [Validation] 验证环境：绑定单一的稳定基准图，防止评估基准浮动
         print(f"基准评估图 (Eval Graph): {data_path}")
@@ -272,7 +278,7 @@ def train(args):
                 start_episode = checkpoint.get('episode', 0) + 1 if isinstance(checkpoint, dict) and 'episode' in checkpoint else 1
                 print(f"恢复成功. 起始 Episode: {start_episode}")
             except Exception as e:
-                print(f"⚠️ 恢复失败: 模型结构不匹配或缺少键值 (可能是 configs 修改了层数/维度). 跳过恢复。\n报错信息截取: {str(e)[:100]}...")
+                print(f"⚠️ 恢复失败: 模型结构不匹配或缺少键值 (可能是 configs 修改了层数/维度). 跳过恢复。\\n报错信息截取: {str(e)[:100]}...")
         
         # 最佳模型记录
         best_makespan = float('inf')
@@ -288,159 +294,145 @@ def train(args):
         
         memory = Memory()
         
-        # 初始化 SIL 名人堂 Buffer
-        if getattr(configs, 'use_sil', False):
-            sil_buffer = SILBuffer(capacity=getattr(configs, 'sil_capacity', 10))
-            print(f"SIL (自我模仿学习) 已开启. 名人堂容量: {sil_buffer.capacity}")
-        else:
-            sil_buffer = None
-        
         # 5. 训练循环参数
         max_episodes = configs.max_episodes 
         update_every_episodes = configs.update_every_episodes
         eval_freq = configs.eval_freq
         
-        print(f"开始 Episode 循环 (Max: {max_episodes})...")
+        print(f"开始 DPPO Episode 循环 (Max: {max_episodes}, Envs: {num_envs})...")
         
         for ep in range(start_episode, configs.max_episodes + 1):
             
-            # 每轮迭代开始前强制恢复训练模式，开启 Dropout 等机制
             agent.policy.train()
-            
-            # 采样温度：训练时必须使用 configs.sample_temperature (通常为 1.0) 开启随机探索
-            # 只有评估时才使用 configs.eval_temperature (通常为 0.0) 追求稳健
             current_temp = configs.sample_temperature
             
-            # 课程式学习 (缓解初期 Critic 震荡)
-            # 训练前期关闭随机时间与技能波动，给网络一个稳定的静态拟合期
             curr_curriculum_episodes = configs.curriculum_episodes
-            apply_noise = configs.randomize_durations
-            if ep <= curr_curriculum_episodes:
-                apply_noise = False
+            apply_noise = configs.randomize_durations if ep > curr_curriculum_episodes else False
                 
-            state = env.reset(randomize_duration=apply_noise, randomize_workers=apply_noise)
+            states = vec_env.reset_all(randomize_duration=apply_noise, randomize_workers=apply_noise)
+            dones = [False] * num_envs
+            ep_rewards = [0.0] * num_envs
             
-            done = False
-            ep_reward = 0
+            # 为每个环境维护独立的轨迹缓冲区
+            env_memories = [Memory() for _ in range(num_envs)]
             
-            # 动态设置最大步数 (防止无限循环，通常设为任务数的2倍)
-            max_steps = env.num_tasks * 2 
+            max_steps = max([e.num_tasks for e in vec_env.envs]) * 2 
             
             for t in range(max_steps):
-                # 获取 Mask
-                task_mask, station_mask, worker_mask = env.get_masks()
-                t_mask = task_mask.to(device)
-                s_mask = station_mask.to(device)
-                w_mask = worker_mask.to(device)
-                if t_mask.all():
-                     # 尝试跳跃时间等待未来事件解锁资源
-                     if env.try_wait_for_resources():
-                         continue
-
-                     print(f"REAL DEADLOCK (Step {t}): 没有任何合法的任务派发（可能是前置任务全卡死），且未来无待完成事件。")
-                     # [Scale Invariance] 动态死锁惩罚：惩罚倍数 * (理想总工时 / 均值工时)
-                     dynamic_penalty = configs.deadlock_penalty_multiplier * (env.ideal_makespan / env.mean_task_time)
-                     reward = -dynamic_penalty * configs.r_coef_makespan * configs.reward_scale 
-                     done = True
-                     # 将死锁终局的极度惩罚，追加给上一个做出决策的动作
-                     if len(memory.rewards) > 0:
-                         memory.rewards[-1] += reward
-                         memory.is_terminals[-1] = True
-                     ep_reward += reward
-                     break
-                     
-                if w_mask.all():
-                     # 所有工人都在忙，理论上 _advance_time 会跳过这段时间，
-                     # 但如果出现这种情况，说明时间推进逻辑可能需要检查。
-                     # 这里仅作警告。
-                     pass
-                
-                # 选择动作 (Stochastic with Annealed Temperature)
-                action, logprob, val, _, is_invalid = agent.select_action(
-                    state.to(device), 
-                    mask_task=t_mask, 
-                    mask_station_matrix=s_mask,
-                    mask_worker=w_mask,
-                    deterministic=False,
-                    temperature=current_temp
-                )
-                
-                # 无效动作的软惩罚
-                if configs.ablation_no_mask and is_invalid:
-                     dynamic_penalty = configs.deadlock_penalty_multiplier * (env.ideal_makespan / env.mean_task_time)
-                     reward = -dynamic_penalty * configs.r_coef_makespan * configs.reward_scale 
-                     done = True      # Terminate episode immediately to prevent infinite loops of illegal actions
-                     
-                     memory.states.append(env.get_state_snapshot()) 
-                     memory.actions.append(action)
-                     memory.logprobs.append(torch.tensor(logprob).to(device) if not isinstance(logprob, torch.Tensor) else logprob)
-                     memory.rewards.append(reward)
-                     memory.is_terminals.append(done)
-                     memory.masks.append((task_mask.cpu(), station_mask.cpu(), worker_mask.cpu()))
-                     memory.values.append(torch.tensor(val).to(device) if not isinstance(val, torch.Tensor) else val)
-                     ep_reward += reward
-                     break
-                
-                # 执行动作
-                next_state, reward, done, info = env.step(action)
-                
-                # 存储轨迹 (取代原有几兆的完整异构图对象，只存极小的快照)
-                memory.states.append(env.get_state_snapshot()) 
-                memory.actions.append(action)
-                memory.logprobs.append(logprob)
-                memory.rewards.append(reward)
-                memory.is_terminals.append(done)
-                memory.masks.append((task_mask.cpu(), station_mask.cpu(), worker_mask.cpu()))
-                memory.values.append(val)
-                
-                state = next_state
-                ep_reward += reward
-                
-                if done:
+                if all(dones):
                     break
+                    
+                masks_list = vec_env.get_masks_all()
+                active_indices = [i for i, d in enumerate(dones) if not d]
+                
+                # Check deadlocks
+                for i in active_indices:
+                    t_mask, s_mask, w_mask = masks_list[i]
+                    if t_mask.all():
+                        if vec_env.envs[i].try_wait_for_resources():
+                            continue
+                        
+                        dynamic_penalty = configs.deadlock_penalty_multiplier * (vec_env.envs[i].ideal_makespan / vec_env.envs[i].mean_task_time)
+                        reward = -dynamic_penalty * configs.r_coef_makespan * configs.reward_scale 
+                        dones[i] = True
+                        if len(env_memories[i].rewards) > 0:
+                            env_memories[i].rewards[-1] += reward
+                            env_memories[i].is_terminals[-1] = True
+                        ep_rewards[i] += reward
+                        
+                active_indices = [i for i, d in enumerate(dones) if not d]
+                if not active_indices:
+                    break
+                
+                # Sequential Inference for Active Envs
+                actions = [None] * num_envs
+                
+                for i in active_indices:
+                    t_mask, s_mask, w_mask = masks_list[i]
+                    
+                    action, logprob, val, _, is_invalid = agent.select_action(
+                        states[i].to(device), 
+                        mask_task=t_mask.to(device), 
+                        mask_station_matrix=s_mask.to(device),
+                        mask_worker=w_mask.to(device),
+                        deterministic=False,
+                        temperature=current_temp
+                    )
+                    
+                    if configs.ablation_no_mask and is_invalid:
+                         dynamic_penalty = configs.deadlock_penalty_multiplier * (vec_env.envs[i].ideal_makespan / vec_env.envs[i].mean_task_time)
+                         reward = -dynamic_penalty * configs.r_coef_makespan * configs.reward_scale 
+                         dones[i] = True      
+                         
+                         env_memories[i].states.append(vec_env.envs[i].get_state_snapshot()) 
+                         env_memories[i].actions.append(action)
+                         env_memories[i].logprobs.append(torch.tensor(logprob).to(device) if not isinstance(logprob, torch.Tensor) else logprob)
+                         env_memories[i].rewards.append(reward)
+                         env_memories[i].is_terminals.append(True)
+                         env_memories[i].masks.append((t_mask, s_mask, w_mask))
+                         env_memories[i].values.append(torch.tensor(val).to(device) if not isinstance(val, torch.Tensor) else val)
+                         ep_rewards[i] += reward
+                         actions[i] = None
+                    else:
+                         actions[i] = action
+                         
+                         env_memories[i].states.append(vec_env.envs[i].get_state_snapshot()) 
+                         env_memories[i].actions.append(action)
+                         env_memories[i].logprobs.append(logprob)
+                         env_memories[i].masks.append((t_mask, s_mask, w_mask))
+                         env_memories[i].values.append(val)
+                         # rewards and dones will be appended after step
+                
+                # Parallel Step
+                next_states, step_rewards, step_dones, infos = vec_env.step_all(actions)
+                
+                for i in active_indices:
+                    if actions[i] is not None:
+                        env_memories[i].rewards.append(step_rewards[i])
+                        env_memories[i].is_terminals.append(step_dones[i])
+                        ep_rewards[i] += step_rewards[i]
+                        dones[i] = step_dones[i]
+                        states[i] = next_states[i]
             
-            # 提取每次训练结束时的实时完工耗时
-            ep_makespan = np.max(env.station_wall_clock) if len(env.assigned_tasks) > 0 else 0.0
-            is_deadlock = len(env.assigned_tasks) < env.num_tasks
-            status_str = "[DEADLOCK]" if is_deadlock else "[COMPLETED]"
+            # Episode Summary
+            avg_reward = sum(ep_rewards) / num_envs
             
-            # 记录日志
-            writer.add_scalar('Reward/Episode', ep_reward, ep)
-            writer.add_scalar('Train/WallClock_Makespan', ep_makespan, ep)
+            makespans = []
+            for i in range(num_envs):
+                ep_makespan = np.max(vec_env.envs[i].station_wall_clock) if len(vec_env.envs[i].assigned_tasks) > 0 else 0.0
+                makespans.append(ep_makespan)
+            avg_makespan = sum(makespans) / num_envs
+                
+            writer.add_scalar('Reward/Episode_Avg', avg_reward, ep)
+            writer.add_scalar('Train/WallClock_Makespan_Avg', avg_makespan, ep)
             
-            print(f"Episode {ep} {status_str} | Reward: {ep_reward:.2f} | Steps: {t+1} | Makespan: {ep_makespan:.1f}")
+            status_strs = ["DEADLOCK" if len(vec_env.envs[i].assigned_tasks) < vec_env.envs[i].num_tasks else "COMPLETED" for i in range(num_envs)]
+            print(f"Episode {ep} | Avg Reward: {avg_reward:.2f} | Avg Makespan: {avg_makespan:.1f} | Statuses: {status_strs}")
             
-            # --- [新增] SIL 记录绝佳比赛 ---
-            if sil_buffer is not None and not is_deadlock:
-                # 假设我们只保留 makespan < sil_threshold 的，或者直接全丢给 Buffer 让它自己排
-                if ep_makespan <= getattr(configs, 'sil_threshold', 9999.0):
-                    added = sil_buffer.add_episode(ep_makespan, memory, configs.gamma)
-                    if added:
-                        print(f"      🌟 发现高光操作 (Makespan: {ep_makespan:.1f})! 已录入 SIL 名人堂。")
+            # Combine memories
+            for i in range(num_envs):
+                memory.states.extend(env_memories[i].states)
+                memory.actions.extend(env_memories[i].actions)
+                memory.logprobs.extend(env_memories[i].logprobs)
+                memory.rewards.extend(env_memories[i].rewards)
+                memory.is_terminals.extend(env_memories[i].is_terminals)
+                memory.masks.extend(env_memories[i].masks)
+                memory.values.extend(env_memories[i].values)
             
             # PPO 更新
             if ep % update_every_episodes == 0:
                 try:
-                    metrics = agent.update(memory, env)
+                    metrics = agent.update(memory, vec_env.envs[0])
                     
-                    # --- [新增] 手动线性学习率衰减 (Linear LR Decay) ---
-                    # 迫使 PPO 在末期走非常细微的精准步伐 (如果不使用 ScheduleFree)
                     if not getattr(configs, 'use_schedule_free', False):
                         progress = min(1.0, ep / configs.max_episodes)
                         min_lr = 1e-6
                         current_lr = configs.lr - progress * (configs.lr - min_lr)
                         for param_group in agent.optimizer.param_groups:
                             param_group['lr'] = current_lr
-                    # ----------------------------------------------------
                     
                     for k, v in metrics.items():
                         writer.add_scalar(k, v, ep)
-                        
-                    # --- [新增] SIL 参数迭代 ---
-                    if sil_buffer is not None:
-                        sil_metrics = agent.update_sil(sil_buffer, env)
-                        for k, v in sil_metrics.items():
-                            writer.add_scalar(k, v, ep)
                             
                 except RuntimeError as e:
                     if "out of memory" in str(e) or "OOM" in str(e):

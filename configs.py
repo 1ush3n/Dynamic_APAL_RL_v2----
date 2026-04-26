@@ -88,16 +88,7 @@ class Config:
     use_ema: bool = True                  
     ema_decay: float = 0.995               
     
-    # ------------------
-    # 自我模仿学习 (SIL)超参数
-    # ------------------
-    use_sil: bool = True                  
-    sil_capacity: int = 10               
-    sil_batch_size: int = 8              
-    c_sil: float = 0.1                     
-    sil_epochs: int = 2                  
-    sil_threshold: float = 200.0           
-    
+
     kl_early_stop: float = 0.02            
     
     use_autoregressive_worker: bool = True  
