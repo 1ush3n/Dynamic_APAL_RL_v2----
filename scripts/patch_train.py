@@ -1,7 +1,17 @@
+"""
+[已归档] 训练脚本 DPPO 迁移补丁 v1。
+用于将原始单环境 train.py 自动改写为多环境并行 (DPPO) 版本。
+通过字符串替换方式修改 train.py，生成 vec_env + DPPO 训练循环。
+注意：此脚本为一次性迁移工具，train.py 已手动集成了 DPPO，无需再次运行。
+"""
 import sys
+import os
 import re
 
-with open("train.py", "r", encoding="utf-8") as f:
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TRAIN_PATH = os.path.join(ROOT_DIR, 'train.py')
+
+with open(TRAIN_PATH, "r", encoding="utf-8") as f:
     content = f.read()
 
 # 1. Replace SIL import with VectorEnv import
@@ -28,7 +38,6 @@ content = content.replace(old_env_init, new_env_init)
 # 3. Replace the training loop
 # We will use regex to find the loop part
 pattern = r"        # 初始化 SIL 名人堂 Buffer.*?(?=                # \[Dataset Pool\] 交替课程学习：按设定的 PPO Update 频率切换图纸)"
-import re
 match = re.search(pattern, content, re.DOTALL)
 if not match:
     print("Failed to find the training loop block.")
@@ -190,6 +199,6 @@ new_loop = """        # 5. 训练循环参数
 
 content = content.replace(match.group(0), new_loop)
 
-with open("train.py", "w", encoding="utf-8") as f:
+with open(TRAIN_PATH, "w", encoding="utf-8") as f:
     f.write(content)
 print("Successfully patched train.py")

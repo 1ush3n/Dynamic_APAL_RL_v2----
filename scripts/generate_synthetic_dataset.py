@@ -1,3 +1,9 @@
+"""
+合成数据集生成工具。
+基于模板数据集（如 715.csv），通过随机删除和插入节点的方式生成变体数据集。
+用于测试数据加载管线在非标准拓扑下的鲁棒性。
+运行方式: python scripts/generate_synthetic_dataset.py
+"""
 import sys
 import os
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))

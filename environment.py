@@ -108,6 +108,8 @@ class AirLineEnv_Graph(gym.Env):
         self.ideal_makespan = ctx['ideal_makespan']
         self.total_base_workload = ctx['total_base_workload']
         self.base_durations = ctx['base_durations']
+        self.max_allowed_stations = ctx['max_allowed_stations']
+        self.is_critical = ctx['is_critical']
         
         # 状态变量初始化
         self.current_time = 0.0
@@ -157,6 +159,8 @@ class AirLineEnv_Graph(gym.Env):
         ctx['ideal_makespan'] = self.ideal_makespan
         ctx['total_base_workload'] = self.total_base_workload
         ctx['base_durations'] = self.base_durations
+        ctx['max_allowed_stations'] = self.max_allowed_stations
+        ctx['is_critical'] = self.is_critical
         
     def init_hetero_data(self):
         """
@@ -370,10 +374,6 @@ class AirLineEnv_Graph(gym.Env):
         
         self.assigned_tasks = [] 
         self.task_station_map = {} 
-        self.task_end_times = -np.ones(self.num_tasks) 
-        
-        self.assigned_tasks = [] 
-        self.task_station_map = {} 
         self.task_end_times = -np.ones(self.num_tasks)
         
         # 预计算图拓扑 (前驱/后继)
@@ -428,6 +428,20 @@ class AirLineEnv_Graph(gym.Env):
         
         return self._get_observation()
 
+    def _topological_sort(self):
+        """返回任务的拓扑排序列表"""
+        in_degree = self.num_preds.copy()
+        queue = [i for i in range(self.num_tasks) if in_degree[i] == 0]
+        topo_order = []
+        while queue:
+            u = queue.pop(0)
+            topo_order.append(u)
+            for v in self.successors[u]:
+                in_degree[v] -= 1
+                if in_degree[v] == 0:
+                    queue.append(v)
+        return topo_order
+
     def _calculate_cpm(self):
         """
         关键路径法 (Critical Path Method, CPM)。
@@ -439,17 +453,8 @@ class AirLineEnv_Graph(gym.Env):
         durations = self.task_static_feat[:, 0].numpy()
         num_tasks = self.num_tasks
         
-        # 1. 拓扑排序 (Kahn's Algorithm)
-        in_degree = self.num_preds.copy()
-        queue = [i for i in range(num_tasks) if in_degree[i] == 0]
-        topo_order = []
-        while queue:
-            u = queue.pop(0)
-            topo_order.append(u)
-            for v in self.successors[u]:
-                in_degree[v] -= 1
-                if in_degree[v] == 0:
-                    queue.append(v)
+        # 1. 拓扑排序
+        topo_order = self._topological_sort()
         
         # 2. 正向递推 (ES)
         es = np.zeros(num_tasks)
@@ -492,17 +497,8 @@ class AirLineEnv_Graph(gym.Env):
             if self.fixed_stations[t] != -1:
                 max_allowed[t] = self.fixed_stations[t]
                 
-        # 拓扑排序 (Kahn) - 用于获取线性处理顺序
-        in_degree = self.num_preds.copy()
-        queue = [i for i in range(num_tasks) if in_degree[i] == 0]
-        topo_order = []
-        while queue:
-            u = queue.pop(0)
-            topo_order.append(u)
-            for v in self.successors[u]:
-                in_degree[v] -= 1
-                if in_degree[v] == 0:
-                    queue.append(v)
+        # 拓扑排序 - 用于获取线性处理顺序
+        topo_order = self._topological_sort()
                     
         # 沿着反向拓扑序更新最晚允许工位: 父节点的最晚工位不能晚于任何子节点的最晚工位
         for u in reversed(topo_order):

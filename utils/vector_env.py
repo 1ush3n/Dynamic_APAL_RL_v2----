@@ -3,50 +3,43 @@ from concurrent.futures import ThreadPoolExecutor
 
 class VectorEnv:
     """
-    轻量级的多线程并行环境封装器 (Vectorized Environment Wrapper)
-    用于并行执行多个 AirLineEnv_Graph 的 reset 和 step 操作。
+    同步向量化环境封装器 (Synchronous Dummy Vectorized Environment Wrapper)
+    为了最大化 PyTorch 的 C++ 底层多线程矩阵运算性能，这里特意放弃了 Python 的 ThreadPoolExecutor，
+    以彻底消除 GIL 争用导致的上下文切换开销，使得基于原生 O(1) 内存复用的 env.step() 极速串行运行。
     """
     def __init__(self, make_env_fn, num_envs=4, max_workers=None):
         """
         Args:
             make_env_fn: 一个函数，返回一个新的实例化的环境对象
             num_envs: 并行环境的数量
-            max_workers: 线程池大小
+            max_workers: 废弃参数，仅为保持接口向下兼容
         """
         self.num_envs = num_envs
         self.envs = [make_env_fn(i) for i in range(num_envs)]
-        self.executor = ThreadPoolExecutor(max_workers=max_workers if max_workers else num_envs)
 
     def reset_all(self, randomize_duration=False, randomize_workers=False):
         """
-        并行复位所有环境
+        同步复位所有环境
         """
-        def _reset(env):
-            return env.reset(randomize_duration=randomize_duration, randomize_workers=randomize_workers)
-        
-        results = list(self.executor.map(_reset, self.envs))
+        results = [env.reset(randomize_duration=randomize_duration, randomize_workers=randomize_workers) for env in self.envs]
         return results
 
     def step_all(self, actions):
         """
-        并行步进所有环境
+        同步步进所有环境
         Args:
             actions: 长度为 num_envs 的动作列表
         Returns:
             next_states, rewards, dones, infos 的元组列表
         """
-        def _step(args):
-            env, action = args
-            # 若环境已结束，需传入特定的占位动作或者在此处跳过，
-            # 这里的假设是上层逻辑如果遇到 done，会处理对应的环境逻辑。
+        results = []
+        for i, action in enumerate(actions):
             if action is None:
                 # 环境处于停滞或死锁，不进行物理步进，返回最后状态
-                return env.get_state_snapshot(), 0.0, True, {}
-            return env.step(action)
-            
-        args_list = zip(self.envs, actions)
-        results = list(self.executor.map(_step, args_list))
-        
+                results.append((self.envs[i].get_state_snapshot(), 0.0, True, {}))
+            else:
+                results.append(self.envs[i].step(action))
+                
         next_states = [r[0] for r in results]
         rewards = [r[1] for r in results]
         dones = [r[2] for r in results]
@@ -56,23 +49,16 @@ class VectorEnv:
 
     def get_masks_all(self):
         """
-        并行获取所有环境的 masks
+        同步获取所有环境的 masks
         """
-        def _get_masks(env):
-            return env.get_masks()
-            
-        results = list(self.executor.map(_get_masks, self.envs))
-        return results
+        return [env.get_masks() for env in self.envs]
 
     def try_wait_for_resources_all(self):
-        def _wait(env):
-            return env.try_wait_for_resources()
-        return list(self.executor.map(_wait, self.envs))
+        return [env.try_wait_for_resources() for env in self.envs]
 
     def get_state_snapshot_all(self):
-        def _snap(env):
-            return env.get_state_snapshot()
-        return list(self.executor.map(_snap, self.envs))
+        return [env.get_state_snapshot() for env in self.envs]
 
     def close(self):
-        self.executor.shutdown(wait=True)
+        # 无需关闭线程池
+        pass

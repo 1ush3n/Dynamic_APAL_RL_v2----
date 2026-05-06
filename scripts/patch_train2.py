@@ -1,6 +1,15 @@
+"""
+[已归档] 训练脚本 DPPO 迁移补丁 v2（基于字符串切割法的替代实现）。
+与 patch_train.py 功能相同，仅在替换策略上使用 split/marker 方法代替正则表达式。
+注意：此脚本为一次性迁移工具，train.py 已手动集成了 DPPO，无需再次运行。
+"""
 import sys
+import os
 
-with open("train.py", "r", encoding="utf-8") as f:
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TRAIN_PATH = os.path.join(ROOT_DIR, 'train.py')
+
+with open(TRAIN_PATH, "r", encoding="utf-8") as f:
     content = f.read()
 
 # 1. Replace SIL import with VectorEnv import
@@ -195,6 +204,6 @@ if part1_marker in content and part2_marker in content:
 else:
     print("Markers not found.")
 
-with open("train.py", "w", encoding="utf-8") as f:
+with open(TRAIN_PATH, "w", encoding="utf-8") as f:
     f.write(content)
 print("Successfully patched train.py")

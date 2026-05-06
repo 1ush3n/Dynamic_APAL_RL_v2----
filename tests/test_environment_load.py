@@ -1,3 +1,11 @@
+"""
+测试环境加载：验证 AirLineEnv_Graph 能否正确加载 715.csv 和 290.csv 数据集。
+用于在代码修改后快速验证环境初始化未被破坏。
+"""
+import sys
+import os
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
 from environment import AirLineEnv_Graph
 try:
     env = AirLineEnv_Graph(data_path_or_dir='data/715.csv', seed=42)

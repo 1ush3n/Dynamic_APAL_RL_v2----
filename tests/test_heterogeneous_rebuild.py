@@ -1,6 +1,7 @@
 """
 异构尺寸数据集跨图溯源测试。
-用 290.csv 和 715.csv（不同工序数量）来验证 rebuild 不会维度崩溃。
+用 290.csv 和 715.csv（不同工序数量）来验证 rebuild_state_from_snapshot 不会维度崩溃。
+确保在多数据集混合训练场景下，状态快照的跨图恢复功能正确。
 """
 import sys, io, os
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8')
