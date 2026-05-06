@@ -294,7 +294,7 @@ class PPOAgent:
             
         return action_tuple, action_logprob.item(), state_value.item(), specific_station_mask, is_invalid_action
 
-    def update(self, memory: Any, env: Any = None) -> Dict[str, float]:
+    def update(self, memory: Any, env: Any = None, current_ep: int = 1) -> Dict[str, float]:
         """
         PPO 更新逻辑。
         
@@ -575,11 +575,9 @@ class PPOAgent:
                 policy_loss = -torch.min(surr1, surr2).mean()
                 
                 c_val = configs.c_value
-                decay_eps = configs.entropy_decay_episodes
-                update_freq = configs.update_every_episodes
-                decay_updates = max(1, decay_eps // update_freq)  # 将 Episode 跨度转换为 Update 次数跨度
+                decay_eps = max(1, configs.entropy_decay_episodes)
                 
-                ent_progress = min(1.0, self.current_step / decay_updates)
+                ent_progress = min(1.0, current_ep / decay_eps)
                 
                 c_ent_base = configs.c_entropy
                 c_ent_end = configs.c_entropy_end

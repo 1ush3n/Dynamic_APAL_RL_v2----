@@ -51,6 +51,7 @@ class Config:
     # ------------------
     # PPO 训练超参数 (PPO Training)
     # ------------------
+    num_envs: int = 4                      # DPPO 并行环境数量
     lr: float = 1e-4                       # 初始学习率
     gamma: float = 0.999                   # 折扣因子
     k_epochs: int = 4                      # 每次更新循环次数
@@ -61,12 +62,12 @@ class Config:
     
     estimated_cmax_station_slots: float = 1.0 
     
-    c_policy: float = 0.06                  # Policy Loss 权重
+    c_policy: float = 0.02                  # Policy Loss 权重
     c_value: float = 10.0                   # Critic 价值损失权重
     
     r_coef_makespan: float = 1.0           # 宏观目标：Makespan 下班时间推移惩罚
     deadlock_penalty_multiplier: float = 2.0 # 死锁惩罚项 (相对于理想总完工时间的倍数)
-    reward_scale: float = 0.005            # 全局奖励缩放乘数
+    reward_scale: float = 0.02            # 全局奖励缩放乘数
     
     c_entropy: float = 0.0001                
     c_entropy_end: float = 0.00001            

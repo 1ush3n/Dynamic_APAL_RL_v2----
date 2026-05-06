@@ -37,7 +37,7 @@ class ActionMasker:
         free_locks = env.worker_locks
         
         from configs import configs
-        max_slots = getattr(configs, 'max_slots_per_station', 15)
+        max_slots = getattr(configs, 'max_slots_per_station', 3)
                  
         for t in ready_indices:
             # A. 站位前驱约束

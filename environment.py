@@ -42,9 +42,14 @@ class AirLineEnv_Graph(gym.Env):
         super().__init__()
         self.render_mode = render_mode
         
-        # 设置随机种子以保证环境复现性 (Determinism)
+        # 设置私有随机种子以保证多环境并行复现性并防止血崩
         if seed is not None:
-            np.random.seed(seed)
+            self.np_random = np.random.RandomState(seed)
+        else:
+            self.np_random = np.random.RandomState()
+            
+        # P0 漏洞修复: 初始化最大时间锚点
+        self.max_time = 1e6
         
         self.num_workers = configs.n_w
         self.num_stations = configs.n_m
@@ -298,7 +303,7 @@ class AirLineEnv_Graph(gym.Env):
         # Gymnasium seed forward compatibility
         super().reset(seed=seed, options=options)
         if seed is not None:
-             np.random.seed(seed)
+             self.np_random.seed(seed)
              
         # ====================
         # [Domain Randomization] Worker Pool Sampling
@@ -306,7 +311,7 @@ class AirLineEnv_Graph(gym.Env):
         if randomize_workers:
             min_w = configs.n_w_min
             max_w = configs.n_w
-            self.num_workers = np.random.randint(min_w, max_w + 1)
+            self.num_workers = self.np_random.randint(min_w, max_w + 1)
             
             # 保障覆盖率的抽样：确保所有必要的技能都有人会
             req_skills = self.task_static_feat[:, 1].unique().long().numpy()
@@ -314,17 +319,17 @@ class AirLineEnv_Graph(gym.Env):
             for req in req_skills:
                 capable_workers = np.where(self.full_worker_skill_matrix[:, req] == 1)[0]
                 if len(capable_workers) > 0:
-                    selected.add(np.random.choice(capable_workers))
+                    selected.add(self.np_random.choice(capable_workers))
             
             remaining = list(set(range(self.n_w_max)) - selected)
             num_to_add = self.num_workers - len(selected)
             if num_to_add > 0:
-                selected.update(np.random.choice(remaining, num_to_add, replace=False))
+                selected.update(self.np_random.choice(remaining, num_to_add, replace=False))
             else:
                 self.num_workers = len(selected)
                 
             w_indices = np.array(list(selected))
-            np.random.shuffle(w_indices)
+            self.np_random.shuffle(w_indices)
         else:
             self.num_workers = configs.n_w
             w_indices = np.arange(self.num_workers)
@@ -353,19 +358,19 @@ class AirLineEnv_Graph(gym.Env):
             # 训练时随机波动概率，测试/推理时使用基础配置
             if randomize_duration or randomize_workers:
                 prob_max = getattr(configs, 'prob_worker_absent_max', 0.15)
-                p_absent = np.random.uniform(prob_base, max(prob_base, prob_max))
+                p_absent = self.np_random.uniform(prob_base, max(prob_base, prob_max))
             else:
                 p_absent = prob_base
                 
             if p_absent > 0:
-                absent_workers = np.where(np.random.rand(self.num_workers) < p_absent)[0]
+                absent_workers = np.where(self.np_random.rand(self.num_workers) < p_absent)[0]
                 dur_min = getattr(configs, 'absence_duration_min', 1.0)
                 dur_max = getattr(configs, 'absence_duration_max', 15.0)
                 typical_horizon = 200.0 # 假设典型工程在 200 小时内
                 
                 for w in absent_workers:
-                    leave_time = np.random.uniform(0, typical_horizon)
-                    duration = np.random.uniform(dur_min, dur_max)
+                    leave_time = self.np_random.uniform(0, typical_horizon)
+                    duration = self.np_random.uniform(dur_min, dur_max)
                     self.event_queue.push(Event(leave_time, EventType.WORKER_LEAVE, {'worker_id': int(w), 'duration': float(duration)}))
         
         # [Slot Model] - 记录每个站位中各并行工序的预计完成时间，用于计算等待延迟
@@ -771,8 +776,13 @@ class AirLineEnv_Graph(gym.Env):
                     zero_run_count += 1
                     
             if zero_run_count > 0:
+                self.total_zero_runs = getattr(self, 'total_zero_runs', 0) + zero_run_count
+                if self.total_zero_runs > self.num_tasks * 2:
+                    raise RuntimeError(f"Infinite loop detected in 0-duration task resolution at time {self.current_time}. Check task graph topology.")
                 # 如果处理了 0工时任务，可能解锁了新任务，需要重新进入循环检查
                 continue
+            else:
+                self.total_zero_runs = 0
             
             # 3. 检查是否需要 Agent 介入
             # 只有当存在 "可行 (Valid)" 任务时，才暂停并在 State 中返回。
@@ -860,7 +870,7 @@ class AirLineEnv_Graph(gym.Env):
         
         # [Feature Upgrade: 连续时间特征支撑排队决策]
         # 计算站位槽位释放时间
-        max_slots = getattr(configs, 'max_slots_per_station', 15)
+        max_slots = getattr(configs, 'max_slots_per_station', 3)
         for s in range(self.num_stations):
             heap = self.station_task_finish_times[s]
             if len(heap) >= max_slots:
@@ -966,7 +976,7 @@ class AirLineEnv_Graph(gym.Env):
         station_x[:, 0] = torch.tensor(snapshot['station_loads'], dtype=torch.float) / max(1.0, ctx['ideal_station_load'])
         
         # [Feature Upgrade: Wait time rebuild]
-        max_slots = getattr(configs, 'max_slots_per_station', 15)
+        max_slots = getattr(configs, 'max_slots_per_station', 3)
         
         global_mobile_count = np.sum(snap_locks == 0)
         station_x[:, 2] = float(global_mobile_count) / snap_num_workers

@@ -422,7 +422,7 @@ def train(args):
             # PPO 更新
             if ep % update_every_episodes == 0:
                 try:
-                    metrics = agent.update(memory, vec_env.envs[0])
+                    metrics = agent.update(memory, vec_env.envs[0], current_ep=ep)
                     
                     if not getattr(configs, 'use_schedule_free', False):
                         progress = min(1.0, ep / configs.max_episodes)
