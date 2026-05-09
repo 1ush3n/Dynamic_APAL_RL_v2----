@@ -1,0 +1,269 @@
+toolName: todo_write
+            
+status: success
+          
+Todos updated: 3 items
+          
+先快速确认 configs.py 当前状态，然后先修复上次审计发现的缺失参数：
+        
+            
+toolName: view_files
+            
+status: success
+          
+            
+filePath: d:\OneDrive\研究生\HGP-期刊\Dynamic_APAL_RL_v2-重构版\configs.py
+          
+好的，`num_envs` 已经补上了。让我先快速修复上次审计发现的那个严重 Bug (`max_time` 未初始化)，然后生成完整方案。
+        
+            
+toolName: view_files
+            
+status: success
+          
+            
+filePath: d:\OneDrive\研究生\HGP-期刊\Dynamic_APAL_RL_v2-重构版\environment.py
+          
+
+        
+            
+toolName: search_by_regex
+            
+status: success
+          
+query: max_time
+          
+好的，`max_time` 已经初始化了。现在直接生成完整方案。
+        
+            
+toolName: todo_write
+            
+status: success
+          
+Todos updated: 3 items
+          
+---
+
+# 📐 参数灵敏度分析 — 三阶段完整方案与命令
+
+## ⏱️ 预计总耗时
+
+| 阶段 | 耗时 | 目的 |
+|------|:----:|------|
+| **T0 · 烟雾测试** | ~2 min | 验证脚本不报错 |
+| **T1 · 核心调参** | ~60 min | 对 makespan 影响最大的 6 个参数 |
+| **T2 · 深度扫描** | ~90 min | 模型架构 + 辅助参数 |
+
+> 所有命令基于 `scripts/sensitivity_analysis.py`，在项目根目录 `d:\OneDrive\研究生\HGP-期刊\Dynamic_APAL_RL_v2-重构版` 下执行。
+
+---
+
+## 🔵 T0 · 烟雾测试（先跑这个，1 条命令）
+
+**目的**：验证脚本通路正常，确认环境+模型+训练能在 10 个 episode 内不崩溃。
+
+```powershell
+# T0: 用 --quick-test 快速验证脚本（只跑 10 个 episode，~2分钟）
+python scripts/sensitivity_analysis.py --quick-test --data data/290.csv
+```
+
+**预期输出**：`results/sensitivity/` 下出现 `raw_lr.csv` 和 `sensitivity_lr.png`，控制台打印 `TESTING lr_vs_makespan` 之类的输出。
+
+> ⚠️ 如果 T0 报错，请不要继续 T1/T2，先排查错误。
+
+---
+
+## 🟠 T1 · 核心调参（6 个参数，逐个运行）
+
+这些是对训练效果**最敏感**的参数，每一个都值得单独扫描。
+
+### T1-1 · 学习率 `lr` ⭐⭐⭐（最关键）
+
+```powershell
+# 扫描 5 档学习率，约 10 分钟
+python scripts/sensitivity_analysis.py --param lr --values 1e-5,5e-5,1e-4,5e-4,1e-3 --data data/290.csv
+```
+
+| 值 | 含义 |
+|----|------|
+| `1e-5` | 极慢收敛，保守 |
+| `5e-5` | 偏慢 |
+| `1e-4` | **当前默认值** |
+| `5e-4` | 偏快，可能震荡 |
+| `1e-3` | 极快，可能发散 |
+
+**看什么**：`results/sensitivity/sensitivity_lr.png` 中 "Best Makespan" 曲线——U 型底就是最佳值。
+
+---
+
+### T1-2 · PPO Clip `eps_clip`
+
+```powershell
+python scripts/sensitivity_analysis.py --param eps_clip --values 0.05,0.1,0.2,0.3,0.4 --data data/290.csv
+```
+
+| 值 | 含义 |
+|----|------|
+| `0.05` | 极度保守，几乎不更新 |
+| `0.1` | 保守 |
+| `0.2` | **当前默认值（PPO 论文原值）** |
+| `0.3` | 激进 |
+| `0.4` | 极激进，可能策略崩溃 |
+
+---
+
+### T1-3 · 折扣因子 `gamma`
+
+```powershell
+python scripts/sensitivity_analysis.py --param gamma --values 0.95,0.99,0.995,0.999 --data data/290.csv
+```
+
+| 值 | 含义 |
+|----|------|
+| `0.95` | 短视，只关心近 20 步 |
+| `0.99` | 近视约 100 步 |
+| `0.995` | 中程 ~200 步 |
+| `0.999` | **当前默认值**，超长程 ~1000 步 |
+
+---
+
+### T1-4 · GAE Lambda `gae_lambda`
+
+```powershell
+python scripts/sensitivity_analysis.py --param gae_lambda --values 0.8,0.9,0.95,0.98,1.0 --data data/290.csv
+```
+
+---
+
+### T1-5 · 奖励缩放 `reward_scale`
+
+```powershell
+python scripts/sensitivity_analysis.py --param reward_scale --values 0.001,0.005,0.01,0.02,0.05,0.1 --data data/290.csv
+```
+
+上次审计发现典型单步奖励约 0.01，乘以这个乘数后进入 loss。如果最优值显著大于 `0.02`（当前），说明信号确实过弱。
+
+---
+
+### T1-6 · K Epochs `k_epochs`
+
+```powershell
+python scripts/sensitivity_analysis.py --param k_epochs --values 2,4,8,16 --data data/290.csv
+```
+
+---
+
+## 🟢 T2 · 深度扫描（5 个参数，可选）
+
+### T2-1 · 隐藏层维度 `hidden_dim`
+
+```powershell
+python scripts/sensitivity_analysis.py --param hidden_dim --values 64,128,256 --data data/290.csv
+```
+
+**注意**：这个参数会改变模型结构，运行时间较长。
+
+---
+
+### T2-2 · GAT 层数 `num_gat_layers`
+
+```powershell
+python scripts/sensitivity_analysis.py --param num_gat_layers --values 2,3,5,7 --data data/290.csv
+```
+
+---
+
+### T2-3 · 注意力头数 `num_heads`
+
+```powershell
+python scripts/sensitivity_analysis.py --param num_heads --values 2,4,8 --data data/290.csv
+```
+
+---
+
+### T2-4 · Policy/Value 损失权重比
+
+```powershell
+# Policy 权重
+python scripts/sensitivity_analysis.py --param c_policy --values 0.01,0.02,0.06,0.1,0.5 --data data/290.csv
+
+# Value 权重
+python scripts/sensitivity_analysis.py --param c_value --values 1.0,5.0,10.0,20.0 --data data/290.csv
+```
+
+---
+
+### T2-5 · 域随机化工时扰动 `dur_random_range`
+
+```powershell
+python scripts/sensitivity_analysis.py --param dur_random_range --values 0.0,0.1,0.2,0.3,0.5 --data data/290.csv
+```
+
+---
+
+## 🏃 一键批量运行（所有 T1 参数）
+
+如果你有一整晚的时间，可以把 T1 全部跑完：
+
+```powershell
+python scripts/sensitivity_analysis.py --all --data data/290.csv --episodes 50
+```
+
+这会自动跑全部 13 个预设参数网格，并在 `results/sensitivity/` 生成：
+- `raw_<param>.csv` — 每个参数的原始数据
+- `sensitivity_<param>.png` — 每个参数的对比图表
+- `sensitivity_summary.csv` — 汇总排序表
+- `sensitivity_report.txt` — 文字报告
+
+---
+
+## 📊 结果解读指南
+
+运行完任一命令后，打开 `results/sensitivity/` 目录：
+
+| 文件 | 怎么看 |
+|------|--------|
+| `sensitivity_<param>.png` | 6 个子图，看 **Best Makespan（越低越好）** 和 **Convergence Speed（越快越好）** |
+| `sensitivity_summary.csv` | **Sensitivity %** 列——值越大的参数越需要精细调整 |
+| `sensitivity_report.txt` | 直接给出每个参数的**推荐值** |
+
+### 典型的最优参数形状
+
+```
+Best Makespan
+    │
+    │  ╲
+    │   ╲___     ← U 型底 = 最优值
+    │       ╲___╱
+    │
+    └────────────────── param value
+```
+
+如果曲线**单调下降**——说明还没到底，应该往该方向继续延伸测试值。
+
+如果曲线**发散**（makespan = 99999）——说明该值导致训练崩溃，该值不可用。
+
+---
+
+## ✅ 建议执行顺序（复制粘贴即可）
+
+```powershell
+# 第1步：验证脚本（必做）
+python scripts/sensitivity_analysis.py --quick-test --data data/290.csv
+
+# 第2步：最关键的3个参数（优先）
+python scripts/sensitivity_analysis.py --param lr --values 1e-5,5e-5,1e-4,5e-4,1e-3 --data data/290.csv
+python scripts/sensitivity_analysis.py --param eps_clip --values 0.05,0.1,0.2,0.3,0.4 --data data/290.csv
+python scripts/sensitivity_analysis.py --param gamma --values 0.95,0.99,0.995,0.999 --data data/290.csv
+
+# 第3步：剩下的 T1 参数
+python scripts/sensitivity_analysis.py --param gae_lambda --values 0.8,0.9,0.95,0.98,1.0 --data data/290.csv
+python scripts/sensitivity_analysis.py --param reward_scale --values 0.001,0.005,0.01,0.02,0.05,0.1 --data data/290.csv
+python scripts/sensitivity_analysis.py --param k_epochs --values 2,4,8,16 --data data/290.csv
+
+# 第4步：如果有时间，跑 T2
+python scripts/sensitivity_analysis.py --param hidden_dim --values 64,128,256 --data data/290.csv
+python scripts/sensitivity_analysis.py --param num_gat_layers --values 2,3,5,7 --data data/290.csv
+```
+
+跑完 `lr` 和 `eps_clip` 后就能得到最有价值的结论；跑完全部 T1 后可以确定最佳默认配置；T2 可以根据需要选择性运行以观察模型规模的影响。

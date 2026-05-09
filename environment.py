@@ -713,11 +713,7 @@ class AirLineEnv_Graph(gym.Env):
            - 如果无 -> 跳跃到下一个事件发生的时间点。
         """
         while True:
-            # 增加队列非空与异常容量断言防护
-            if self.event_queue.is_empty():
-                self.current_time = self.max_time
-                # Queue empty means simulation ends
-                return
+            # 删除破坏性的 early return，因为在空队列情况下，仍然可能需要处理 0 工时任务
             
             # 由于 EventQueue 内部已控制容量，这里的长度告警可以移除或使用 len()
             if len(self.event_queue) > 10000:

@@ -18,14 +18,14 @@ class Config:
     n_w_max: int = 100                   # 工人池总上限 (最大可配置的工人数量，固定池容量)
     n_w_min: int = 60                    # 每回合训练随机抽取的最小工人数 (Domain Randomization)
     n_w: int = 80                        # 每回合训练抽取的最大工人数，及验证(Eval)阶段固定的工人数
-    max_slots_per_station: int = 3       # 每站位同时执行的最大工序数（物理工位槽）
+    max_slots_per_station: int = 15       # 每站位同时执行的最大工序数（物理工位槽）
     
     # ------------------
     # 模型超参数 (Model Hyperparameters)
     # ------------------
     hidden_dim: int = 128                # 隐藏层维度 (Embedding Size)
     num_gat_layers: int = 5              # GAT 层数 (Message Passing Depth)
-    num_heads: int = 4                   # 多头注意力头数 (Attention Heads)
+    num_heads: int = 8                   # 多头注意力头数 (Attention Heads)
     
     task_feat_dim: int = 17              # Task Node Input Features
     worker_feat_dim: int = 21            # Worker Node Input Features
@@ -34,7 +34,7 @@ class Config:
     # ------------------
     # 泛化性与域随机化 (Domain Randomization)
     # ------------------
-    train_data_path_or_dir: str = "data/train_mix"        # 290+715 混合训练目录
+    train_data_path_or_dir: str = "data/random_datasets"        # 290+715 混合训练目录
     switch_dataset_every_updates: int = 1                 # 频繁切换以增强泛化能力
     randomize_durations: bool = True                      # 开启随机工时扰动
     dur_random_range: float = 0.2                         # 扰动幅度
@@ -54,10 +54,10 @@ class Config:
     num_envs: int = 4                      # DPPO 并行环境数量
     lr: float = 1e-4                       # 初始学习率
     gamma: float = 0.999                   # 折扣因子
-    k_epochs: int = 4                      # 每次更新循环次数
+    k_epochs: int = 2                      # 每次更新循环次数
     eps_clip: float = 0.2                  # PPO Clip阈值
     clip_v_grad_norm: float = 0.1          # 保护 Value Network 梯度的防破甲护盾
-    batch_size: int = 4                    # 严防爆显存
+    batch_size: int = 16                    # 严防爆显存
     r_coef_std: float = 0.5                # 解决坍缩效应
     
     estimated_cmax_station_slots: float = 1.0 

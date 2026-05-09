@@ -35,6 +35,7 @@ from configs import Config
 from environment import AirLineEnv_Graph
 from models.hb_gat_pn import HBGATPN
 from ppo_agent import PPOAgent
+from train import Memory
 
 # ============================================================================
 # 预设扫描网格：定义每个参数的建议测试值
@@ -129,176 +130,205 @@ def run_short_training(
 ) -> Dict[str, Any]:
     """
     使用修改后的参数值执行短训练，返回评估指标。
+
+    关键设计：project 中所有模块（environment, ppo_agent, hb_gat_pn）均通过
+    ``from configs import configs`` 读取模块级全局单例，因此参数变更必须直接
+    作用于 configs.configs 全局对象，而非 deepcopy 后的局部副本。
     """
-    cfg = copy.deepcopy(base_config)
-    setattr(cfg, param_name, param_value)
+    import configs as cfg_module
+    _cfg = cfg_module.configs
 
-    if param_name == 'hidden_dim' or param_name == 'num_gat_layers' or param_name == 'num_heads':
-        cfg.max_episodes = short_episodes * 2
+    old_value = getattr(_cfg, param_name, None)
+    setattr(_cfg, param_name, param_value)
+
+    if param_name in ('hidden_dim', 'num_gat_layers', 'num_heads'):
+        _cfg.max_episodes = short_episodes * 2
     else:
-        cfg.max_episodes = short_episodes
+        _cfg.max_episodes = short_episodes
 
-    cfg.eval_freq = min(cfg.eval_freq, max(1, short_episodes // 5))
+    _cfg.eval_freq = min(2, max(1, short_episodes // 5))
 
-    set_seed(cfg.seed)
-
-    env = AirLineEnv_Graph(data_path_or_dir=data_path, seed=cfg.seed)
-    eval_env = AirLineEnv_Graph(data_path_or_dir=data_path, seed=2026)
+    set_seed(_cfg.seed)
 
     try:
-        model = HBGATPN(cfg).to(device)
-    except Exception as e:
-        return {'error': f'Model init failed: {e}'}
+        env = AirLineEnv_Graph(data_path_or_dir=data_path, seed=_cfg.seed)
+        eval_env = AirLineEnv_Graph(data_path_or_dir=data_path, seed=2026)
 
-    total_updates = max(1, cfg.max_episodes // cfg.update_every_episodes)
-    agent = PPOAgent(
-        model=model, lr=cfg.lr, gamma=cfg.gamma,
-        k_epochs=cfg.k_epochs, eps_clip=cfg.eps_clip,
-        device=device, batch_size=cfg.batch_size,
-        total_timesteps=total_updates,
-    )
+        try:
+            model = HBGATPN(_cfg).to(device)
+        except Exception as e:
+            return {'error': f'Model init failed: {e}'}
 
-    eval_makespans = []
-    eval_balances = []
-    eval_worker_utils = []
-    eval_station_utils = []
-    episode_rewards = []
-
-    for ep in range(1, cfg.max_episodes + 1):
-        agent.policy.train()
-        env.raw_data = env.dataset_pool[env.active_dataset_idx]['raw_data']
-        env.num_tasks = env.dataset_pool[env.active_dataset_idx]['num_tasks']
-
-        state = env.reset(
-            randomize_duration=cfg.randomize_durations,
-            randomize_workers=cfg.randomize_durations
+        total_updates = max(1, _cfg.max_episodes // _cfg.update_every_episodes)
+        agent = PPOAgent(
+            model=model, lr=_cfg.lr, gamma=_cfg.gamma,
+            k_epochs=_cfg.k_epochs, eps_clip=_cfg.eps_clip,
+            device=device, batch_size=_cfg.batch_size,
+            total_timesteps=total_updates,
         )
-        done = False
-        ep_reward = 0.0
-        max_steps = env.num_tasks * 2
 
-        for _ in range(max_steps):
-            if done:
-                break
-            t_mask, s_mask, w_mask = env.get_masks()
-            if t_mask.all():
-                if env.try_wait_for_resources():
-                    continue
-                done = True
-                break
+        eval_makespans = []
+        eval_balances = []
+        eval_worker_utils = []
+        eval_station_utils = []
+        episode_rewards = []
+        memory = Memory()
 
-            action_ret = agent.select_action(
-                state.to(device),
-                mask_task=t_mask.to(device),
-                mask_station_matrix=s_mask.to(device),
-                mask_worker=w_mask.to(device),
-                deterministic=False,
+        for ep in range(1, _cfg.max_episodes + 1):
+            agent.policy.train()
+            env.raw_data = env.dataset_pool[env.active_dataset_idx]['raw_data']
+            env.num_tasks = env.dataset_pool[env.active_dataset_idx]['num_tasks']
+
+            state = env.reset(
+                randomize_duration=_cfg.randomize_durations,
+                randomize_workers=_cfg.randomize_durations
             )
-            if action_ret[0] is None:
-                done = True
-                break
-
-            action, _, _, _, _ = action_ret
-            state, reward, done, _ = env.step(action)
-            ep_reward += reward
-
-        episode_rewards.append(ep_reward)
-
-        if ep % cfg.eval_freq == 0:
-            agent.policy.eval()
-            eval_state = eval_env.reset(randomize_duration=False)
-
-            eval_makespan = None
-            eval_balance = None
-            eval_w_util = None
-            eval_s_util = None
+            done = False
+            ep_reward = 0.0
+            max_steps = env.num_tasks * 2
 
             for _ in range(max_steps):
-                t_mask, s_mask, w_mask = eval_env.get_masks()
+                if done:
+                    break
+                t_mask, s_mask, w_mask = env.get_masks()
                 if t_mask.all():
-                    if eval_env.try_wait_for_resources():
+                    if env.try_wait_for_resources():
                         continue
-                    if len(eval_env.assigned_tasks) != eval_env.num_tasks:
+                    done = True
+                    break
+
+                env_state_snapshot = env.get_state_snapshot()
+
+                action_ret = agent.select_action(
+                    state.to(device),
+                    mask_task=t_mask.to(device),
+                    mask_station_matrix=s_mask.to(device),
+                    mask_worker=w_mask.to(device),
+                    deterministic=False,
+                )
+                if action_ret[0] is None:
+                    done = True
+                    break
+
+                action, logprob, val, _, _ = action_ret
+
+                memory.states.append(env_state_snapshot)
+                memory.actions.append(action)
+                memory.logprobs.append(logprob)
+                memory.masks.append((t_mask, s_mask, w_mask))
+                memory.values.append(val)
+
+                state, reward, done, _ = env.step(action)
+                ep_reward += reward
+
+                memory.rewards.append(reward)
+                memory.is_terminals.append(done)
+
+            episode_rewards.append(ep_reward)
+
+            if ep % _cfg.update_every_episodes == 0:
+                if len(memory.actions) > 0:
+                    agent.update(memory, env, current_ep=ep)
+                memory.clear()
+
+            if ep % _cfg.eval_freq == 0:
+                agent.policy.eval()
+                eval_state = eval_env.reset(randomize_duration=False)
+
+                eval_makespan = None
+                eval_balance = None
+                eval_w_util = None
+                eval_s_util = None
+
+                for _ in range(max_steps):
+                    t_mask, s_mask, w_mask = eval_env.get_masks()
+                    if t_mask.all():
+                        if eval_env.try_wait_for_resources():
+                            continue
+                        if len(eval_env.assigned_tasks) != eval_env.num_tasks:
+                            eval_makespan = 99999.0
+                            eval_balance = 9999.0
+                            eval_w_util = 0.0
+                            eval_s_util = 0.0
+                        break
+
+                    action_ret = agent.select_action(
+                        eval_state.to(device),
+                        mask_task=t_mask.to(device),
+                        mask_station_matrix=s_mask.to(device),
+                        mask_worker=w_mask.to(device),
+                        deterministic=True,
+                        temperature=0.0,
+                        is_eval=True,
+                    )
+                    if action_ret[0] is None:
                         eval_makespan = 99999.0
                         eval_balance = 9999.0
                         eval_w_util = 0.0
                         eval_s_util = 0.0
+                        break
+
+                    eval_action, _, _, _, _ = action_ret
+                    eval_state, _, eval_done, _ = eval_env.step(eval_action)
+                    if eval_done:
+                        break
+
+                if eval_makespan is None:
+                    if len(eval_env.assigned_tasks) == eval_env.num_tasks:
+                        fm = np.max(eval_env.station_wall_clock)
+                        eval_makespan = fm
+                        eval_balance = np.std(eval_env.station_loads)
+                        w_busy = sum(
+                            (end - start) * len(team)
+                            for (_, _, team, start, end) in eval_env.assigned_tasks
+                        )
+                        eval_w_util = w_busy / (eval_env.num_workers * fm) if fm > 0 else 0.0
+                        s_busy = sum(
+                            end - start
+                            for (_, sid, _, start, end) in eval_env.assigned_tasks if sid >= 0
+                        )
+                        max_s = getattr(_cfg, 'max_slots_per_station', 3)
+                        eval_s_util = s_busy / (eval_env.num_stations * max_s * fm) if fm > 0 else 0.0
+                    else:
+                        eval_makespan = 99999.0
+                        eval_balance = 9999.0
+                        eval_w_util = 0.0
+                        eval_s_util = 0.0
+
+                eval_makespans.append(eval_makespan)
+                eval_balances.append(eval_balance)
+                eval_worker_utils.append(eval_w_util)
+                eval_station_utils.append(eval_s_util)
+
+        final_makespan = eval_makespans[-1] if eval_makespans else 99999.0
+        best_makespan = min(eval_makespans) if eval_makespans else 99999.0
+        final_balance = eval_balances[-1] if eval_balances else 9999.0
+        avg_reward_last5 = np.mean(episode_rewards[-5:]) if len(episode_rewards) >= 5 else np.mean(episode_rewards) if episode_rewards else 0.0
+        final_w_util = eval_worker_utils[-1] if eval_worker_utils else 0.0
+        final_s_util = eval_station_utils[-1] if eval_station_utils else 0.0
+
+        convergence_speed = 99999.0
+        if eval_makespans:
+            threshold = best_makespan * 1.1
+            for i, ms in enumerate(eval_makespans):
+                if ms <= threshold:
+                    convergence_speed = (i + 1) * _cfg.eval_freq
                     break
 
-                action_ret = agent.select_action(
-                    eval_state.to(device),
-                    mask_task=t_mask.to(device),
-                    mask_station_matrix=s_mask.to(device),
-                    mask_worker=w_mask.to(device),
-                    deterministic=True,
-                    temperature=0.0,
-                    is_eval=True,
-                )
-                if action_ret[0] is None:
-                    eval_makespan = 99999.0
-                    eval_balance = 9999.0
-                    eval_w_util = 0.0
-                    eval_s_util = 0.0
-                    break
-
-                eval_action, _, _, _, _ = action_ret
-                eval_state, _, eval_done, _ = eval_env.step(eval_action)
-                if eval_done:
-                    break
-
-            if eval_makespan is None:
-                if len(eval_env.assigned_tasks) == eval_env.num_tasks:
-                    fm = np.max(eval_env.station_wall_clock)
-                    eval_makespan = fm
-                    eval_balance = np.std(eval_env.station_loads)
-                    w_busy = sum(
-                        (end - start) * len(team)
-                        for (_, _, team, start, end) in eval_env.assigned_tasks
-                    )
-                    eval_w_util = w_busy / (eval_env.num_workers * fm) if fm > 0 else 0.0
-                    s_busy = sum(
-                        end - start
-                        for (_, sid, _, start, end) in eval_env.assigned_tasks if sid >= 0
-                    )
-                    max_s = getattr(cfg, 'max_slots_per_station', 3)
-                    eval_s_util = s_busy / (eval_env.num_stations * max_s * fm) if fm > 0 else 0.0
-                else:
-                    eval_makespan = 99999.0
-                    eval_balance = 9999.0
-                    eval_w_util = 0.0
-                    eval_s_util = 0.0
-
-            eval_makespans.append(eval_makespan)
-            eval_balances.append(eval_balance)
-            eval_worker_utils.append(eval_w_util)
-            eval_station_utils.append(eval_s_util)
-
-    final_makespan = eval_makespans[-1] if eval_makespans else 99999.0
-    best_makespan = min(eval_makespans) if eval_makespans else 99999.0
-    final_balance = eval_balances[-1] if eval_balances else 9999.0
-    avg_reward_last5 = np.mean(episode_rewards[-5:]) if len(episode_rewards) >= 5 else np.mean(episode_rewards) if episode_rewards else 0.0
-    final_w_util = eval_worker_utils[-1] if eval_worker_utils else 0.0
-    final_s_util = eval_station_utils[-1] if eval_station_utils else 0.0
-
-    convergence_speed = 99999.0
-    if eval_makespans:
-        threshold = best_makespan * 1.1
-        for i, ms in enumerate(eval_makespans):
-            if ms <= threshold:
-                convergence_speed = (i + 1) * cfg.eval_freq
-                break
-
-    return {
-        'param_value': param_value,
-        'final_makespan': final_makespan,
-        'best_makespan': best_makespan,
-        'final_balance': final_balance,
-        'avg_reward_last5': avg_reward_last5,
-        'final_w_util': final_w_util,
-        'final_s_util': final_s_util,
-        'convergence_speed_ep': convergence_speed,
-        'eval_history': eval_makespans,
-    }
+        return {
+            'param_value': param_value,
+            'final_makespan': final_makespan,
+            'best_makespan': best_makespan,
+            'final_balance': final_balance,
+            'avg_reward_last5': avg_reward_last5,
+            'final_w_util': final_w_util,
+            'final_s_util': final_s_util,
+            'convergence_speed_ep': convergence_speed,
+            'eval_history': eval_makespans,
+        }
+    finally:
+        if old_value is not None:
+            setattr(_cfg, param_name, old_value)
 
 
 def run_single_param_sweep(
@@ -371,9 +401,10 @@ def plot_sensitivity(df: pd.DataFrame, param_name: str, output_dir: str):
         ax.set_title(f'{ylabel} ({note})', fontsize=11)
         ax.grid(True, alpha=0.3)
 
+    desc = PRESET_PARAM_GRID.get(param_name, {}).get("description", "").split("/")[0].strip()
     fig.suptitle(
         f'Sensitivity Analysis: {param_name}\n'
-        f'({PRESET_PARAM_GRID.get(param_name, {}).get("description", "")})',
+        f'({desc})',
         fontsize=14, fontweight='bold'
     )
     plt.tight_layout()

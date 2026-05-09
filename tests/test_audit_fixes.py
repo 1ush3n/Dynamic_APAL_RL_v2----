@@ -46,16 +46,16 @@ class TestAuditFixes(unittest.TestCase):
         # 强制开启 Domain Randomization
         configs.enable_dynamic_events = True
         
-        env1.reset(randomize_workers=True, randomize_duration=True)
-        env2.reset(randomize_workers=True, randomize_duration=True)
+        obs1 = env1.reset(randomize_workers=True, randomize_duration=True)
+        obs2 = env2.reset(randomize_workers=True, randomize_duration=True)
         
         # 两次独立的 reset，由于随机数种子被隔离，抽取的工人数量或者持续时间矩阵应存在差异
         # 也有极小概率它们恰巧相同，但在大部分情况下应该是不同的
         w1_count = env1.num_workers
         w2_count = env2.num_workers
         
-        task_x1 = env1.obs_data['task'].x[:, 0]
-        task_x2 = env2.obs_data['task'].x[:, 0]
+        task_x1 = obs1['task'].x[:, 0]
+        task_x2 = obs2['task'].x[:, 0]
         
         # 只要工人数或时间有一个不同即可证明隔离
         is_isolated = (w1_count != w2_count) or not torch.allclose(task_x1, task_x2)
