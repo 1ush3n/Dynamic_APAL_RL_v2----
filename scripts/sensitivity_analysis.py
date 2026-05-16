@@ -246,8 +246,8 @@ def run_short_training(
                         if eval_env.try_wait_for_resources():
                             continue
                         if len(eval_env.assigned_tasks) != eval_env.num_tasks:
-                            eval_makespan = 99999.0
-                            eval_balance = 9999.0
+                            eval_makespan = eval_env.ideal_makespan * 3.0
+                            eval_balance = eval_env.ideal_station_load * 3.0
                             eval_w_util = 0.0
                             eval_s_util = 0.0
                         break
@@ -262,8 +262,8 @@ def run_short_training(
                         is_eval=True,
                     )
                     if action_ret[0] is None:
-                        eval_makespan = 99999.0
-                        eval_balance = 9999.0
+                        eval_makespan = eval_env.ideal_makespan * 3.0
+                        eval_balance = eval_env.ideal_station_load * 3.0
                         eval_w_util = 0.0
                         eval_s_util = 0.0
                         break
@@ -290,8 +290,8 @@ def run_short_training(
                         max_s = getattr(_cfg, 'max_slots_per_station', 3)
                         eval_s_util = s_busy / (eval_env.num_stations * max_s * fm) if fm > 0 else 0.0
                     else:
-                        eval_makespan = 99999.0
-                        eval_balance = 9999.0
+                        eval_makespan = eval_env.ideal_makespan * 3.0
+                        eval_balance = eval_env.ideal_station_load * 3.0
                         eval_w_util = 0.0
                         eval_s_util = 0.0
 
@@ -300,9 +300,9 @@ def run_short_training(
                 eval_worker_utils.append(eval_w_util)
                 eval_station_utils.append(eval_s_util)
 
-        final_makespan = eval_makespans[-1] if eval_makespans else 99999.0
-        best_makespan = min(eval_makespans) if eval_makespans else 99999.0
-        final_balance = eval_balances[-1] if eval_balances else 9999.0
+        final_makespan = eval_makespans[-1] if eval_makespans else eval_env.ideal_makespan * 3.0
+        best_makespan = min(eval_makespans) if eval_makespans else eval_env.ideal_makespan * 3.0
+        final_balance = eval_balances[-1] if eval_balances else eval_env.ideal_station_load * 3.0
         avg_reward_last5 = np.mean(episode_rewards[-5:]) if len(episode_rewards) >= 5 else np.mean(episode_rewards) if episode_rewards else 0.0
         final_w_util = eval_worker_utils[-1] if eval_worker_utils else 0.0
         final_s_util = eval_station_utils[-1] if eval_station_utils else 0.0

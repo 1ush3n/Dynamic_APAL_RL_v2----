@@ -142,9 +142,9 @@ def evaluate_model(env, agent, num_runs=1, temperature=None):
         end_time = time.time()
         
         if len(env.assigned_tasks) != env.num_tasks:
-            # 强化评估时的死锁反馈
-            makespans.append(99999.0) 
-            balances.append(9999.0)
+            # 强化评估时的死锁反馈，改用基于理想周期的界限，防止图表失真
+            makespans.append(env.ideal_makespan * 3.0) 
+            balances.append(env.ideal_station_load * 3.0)
             # 评估时的奖励衰减也与配置挂钩，设为 4 倍死锁惩罚以示严厉
             dynamic_penalty = configs.deadlock_penalty_multiplier * (env.ideal_makespan / env.mean_task_time)
             rewards.append(total_reward - (dynamic_penalty * configs.r_coef_makespan * configs.reward_scale * 4))
@@ -184,6 +184,10 @@ def evaluate_model(env, agent, num_runs=1, temperature=None):
 # ---------------------------------------------------------------------------
 def train(args):
     try:
+        from utils.report_generator import TrainingReporter
+        reporter = TrainingReporter(log_dir=getattr(configs, 'report_dir', 'results/reports'))
+        last_metrics = {}
+        
         print("--- 开始训练 (Starting Training) ---")
         
         # 接管顶层强化学习伪随机核心
@@ -430,6 +434,8 @@ def train(args):
                         current_lr = configs.lr - progress * (configs.lr - min_lr)
                         for param_group in agent.optimizer.param_groups:
                             param_group['lr'] = current_lr
+                            
+                    last_metrics = metrics
                     
                     for k, v in metrics.items():
                         writer.add_scalar(k, v, ep)
@@ -459,6 +465,8 @@ def train(args):
               # [Validation Strategy]
             if ep % configs.eval_freq == 0:
                 makespan, balance, eval_reward, best_sch, eval_duration, w_util, s_util = evaluate_model(eval_env, agent, num_runs=1, temperature=configs.eval_temperature)
+                
+                reporter.add_record(ep, makespan, balance, w_util, s_util, best_sch, eval_reward)
                 
                 print(f"Epoch {ep:04d} [EVAL] | Makespan: {makespan:.2f} \t| Balance Std: {balance:.2f} \t| W-Util: {w_util*100:.1f}% \t| S-Util: {s_util*100:.1f}%")
                 
@@ -498,6 +506,11 @@ def train(args):
                     # [Real-time Tracer] 实时快照抓拍最好成绩的排单策略
                     trace_dir = "checkpoints/eval_traces"
                     os.makedirs(trace_dir, exist_ok=True)
+                    trace_path = os.path.join(trace_dir, "best_schedule_trace.txt")
+                    with open(trace_path, "w", encoding="utf-8") as f:
+                        for item in best_sch:
+                            f.write(f"Station: {item['station']} \t| Task: {item['task']:04d} \t| Worker: {item['worker']} \t| Team: {item['team']}\n")
+                            
                     if best_sch:
                         tasks_data = []
                         for (tid, sid, team, start, end) in best_sch:
@@ -509,12 +522,19 @@ def train(args):
                                  'End': end,
                                  'Duration': end - start
                              })
+                        import pandas as pd
                         df = pd.DataFrame(tasks_data)
                         df.to_csv(os.path.join(trace_dir, f"Ep_{ep}_Best_Schedule.csv"), index=False)
-                        plot_gantt(best_sch, os.path.join(trace_dir, f"Ep_{ep}_Gantt.png"))
-                        print(f"📸 Real-time Schedule Trace exported to {trace_dir}/Ep_{ep}_Gantt.png")
+                        from utils.visualization import plot_gantt
+                        try:
+                            plot_gantt(best_sch, os.path.join(trace_dir, f"Ep_{ep}_Gantt.png"))
+                            print(f"📸 Real-time Schedule Trace exported to {trace_dir}/Ep_{ep}_Gantt.png")
+                        except Exception as e:
+                            pass
                         
-                    
+                # 生成阶段性报告
+                if ep > 0 and ep % getattr(configs, 'generate_report_every_episodes', 100) == 0:
+                    reporter.generate_report(current_ep=ep, metrics_dict=last_metrics)
         # =======================================================================
         # 6. 训练结束 - 终局性能测评与基线对比 (End of Training Evaluation)
         # =======================================================================

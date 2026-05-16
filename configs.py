@@ -14,7 +14,7 @@ class Config:
     # ------------------
     # 环境与图相关 (Environment & Graph)
     # ------------------
-    n_m: int = 5                         # 站位数量 (Stations)
+    n_m: int = 3                         # 站位数量 (Stations)
     n_w_max: int = 100                   # 工人池总上限 (最大可配置的工人数量，固定池容量)
     n_w_min: int = 60                    # 每回合训练随机抽取的最小工人数 (Domain Randomization)
     n_w: int = 80                        # 每回合训练抽取的最大工人数，及验证(Eval)阶段固定的工人数
@@ -24,8 +24,9 @@ class Config:
     # 模型超参数 (Model Hyperparameters)
     # ------------------
     hidden_dim: int = 128                # 隐藏层维度 (Embedding Size)
-    num_gat_layers: int = 5              # GAT 层数 (Message Passing Depth)
-    num_heads: int = 8                   # 多头注意力头数 (Attention Heads)
+    num_gat_layers: int = 7              # GAT 层数 (Message Passing Depth)
+    num_heads: int = 4                   # 多头注意力头数 (Attention Heads)
+    use_leaky_relu: bool = True          # [新增] 是否在深层网络和Critic中使用 LeakyReLU 以防止梯度消失/ReLU死亡
     
     task_feat_dim: int = 17              # Task Node Input Features
     worker_feat_dim: int = 21            # Worker Node Input Features
@@ -46,34 +47,34 @@ class Config:
     enable_dynamic_events: bool = True     # 是否在训练期间开启突发动态事件（域随机化的一部分）
     prob_worker_absent_base: float = 0.0   # 工人缺勤的基础概率（验证和推理时的默认值）
     prob_worker_absent_max: float = 0.15   # 训练时最大随机波动的缺勤概率
-    absence_duration_min: float = 1.0      # 缺勤的最短时间 (小时)
-    absence_duration_max: float = 30.0     # 缺勤的最长时间 (小时)
+    absence_duration_min: float = 10.0      # 缺勤的最短时间 (小时)
+    absence_duration_max: float = 50.0     # 缺勤的最长时间 (小时)
     # ------------------
     # PPO 训练超参数 (PPO Training)
     # ------------------
     num_envs: int = 4                      # DPPO 并行环境数量
-    lr: float = 1e-4                       # 初始学习率
+    lr: float = 5e-5                       # 初始学习率
     gamma: float = 0.999                   # 折扣因子
     k_epochs: int = 2                      # 每次更新循环次数
     eps_clip: float = 0.2                  # PPO Clip阈值
-    clip_v_grad_norm: float = 0.1          # 保护 Value Network 梯度的防破甲护盾
+    clip_v_grad_norm: float = 0.05          # 保护 Value Network 梯度的防破甲护盾
     batch_size: int = 16                    # 严防爆显存
     r_coef_std: float = 0.5                # 解决坍缩效应
     
     estimated_cmax_station_slots: float = 1.0 
     
     c_policy: float = 0.02                  # Policy Loss 权重
-    c_value: float = 10.0                   # Critic 价值损失权重
+    c_value: float = 2.0                   # Critic 价值损失权重
     
     r_coef_makespan: float = 1.0           # 宏观目标：Makespan 下班时间推移惩罚
-    deadlock_penalty_multiplier: float = 2.0 # 死锁惩罚项 (相对于理想总完工时间的倍数)
+    deadlock_penalty_multiplier: float = 1.5 # 死锁惩罚项 (相对于理想总完工时间的倍数)
     reward_scale: float = 0.02            # 全局奖励缩放乘数
     
     c_entropy: float = 0.0001                
     c_entropy_end: float = 0.00001            
     entropy_decay_episodes: int = 100   
     accumulation_steps: int = 16       
-    gae_lambda: float = 0.95               
+    gae_lambda: float = 0.9               
     
     max_episodes: int = 300             
     update_every_episodes: int = 2       
@@ -100,7 +101,12 @@ class Config:
     # ------------------
     # 日志与监控 (Logging)
     # ------------------
-    log_dir: str = "tf-logs"                
+    import platform
+    log_dir: str = "/root/tf-logs" if platform.system() == "Linux" else "tf-logs"
+    
+    # 报告生成 (Report Generation)
+    generate_report_every_episodes: int = 100
+    report_dir: str = "results/reports"
     
     def update_from_dict(self, kwargs: dict):
         """支持通过字典动态更新配置"""

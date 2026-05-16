@@ -20,7 +20,7 @@ import torch
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT_DIR)
 
-import configs
+import configs as cfg
 from environment import AirLineEnv_Graph
 from models.hb_gat_pn import HBGATPN
 from ppo_agent import PPOAgent
@@ -43,11 +43,11 @@ def check(condition, name):
 
 
 def _make_agent(device, total_updates=10):
-    model = HBGATPN(configs.configs).to(device)
+    model = HBGATPN(cfg.configs).to(device)
     agent = PPOAgent(
-        model=model, lr=configs.lr, gamma=configs.gamma,
-        k_epochs=configs.k_epochs, eps_clip=configs.eps_clip,
-        device=device, batch_size=configs.batch_size,
+        model=model, lr=cfg.cfg.configs.lr, gamma=cfg.cfg.configs.gamma,
+        k_epochs=cfg.cfg.configs.k_epochs, eps_clip=cfg.cfg.configs.eps_clip,
+        device=device, batch_size=cfg.cfg.configs.batch_size,
         total_timesteps=total_updates,
     )
     return agent
@@ -56,8 +56,8 @@ def _make_agent(device, total_updates=10):
 def test_reward_calculation():
     print("\n--- test_reward_calculation ---")
     DATA = os.path.join(ROOT_DIR, "data", "290.csv")
-    configs.n_w = 40
-    configs.n_m = 5
+    cfg.cfg.configs.n_w = 40
+    cfg.cfg.configs.n_m = 5
 
     env = AirLineEnv_Graph(data_path_or_dir=DATA, seed=42)
     state = env.reset()
@@ -102,8 +102,8 @@ def test_reward_calculation():
 def test_reward_monotonicity():
     print("\n--- test_reward_monotonicity ---")
     DATA = os.path.join(ROOT_DIR, "data", "290.csv")
-    configs.n_w = 40
-    configs.n_m = 5
+    cfg.cfg.configs.n_w = 40
+    cfg.cfg.configs.n_m = 5
 
     env = AirLineEnv_Graph(data_path_or_dir=DATA, seed=42)
     state = env.reset()
@@ -138,14 +138,14 @@ def test_reward_monotonicity():
 def test_model_forward():
     print("\n--- test_model_forward ---")
     DATA = os.path.join(ROOT_DIR, "data", "290.csv")
-    configs.n_w = 40
-    configs.n_m = 5
+    cfg.cfg.configs.n_w = 40
+    cfg.cfg.configs.n_m = 5
 
     env = AirLineEnv_Graph(data_path_or_dir=DATA, seed=42)
     state = env.reset()
 
     device = torch.device("cpu")
-    model = HBGATPN(configs.configs).to(device)
+    model = HBGATPN(cfg.configs).to(device)
     model.eval()
 
     with torch.no_grad():
@@ -154,22 +154,22 @@ def test_model_forward():
     check('task' in x_dict, "x_dict contains 'task'")
     check('worker' in x_dict, "x_dict contains 'worker'")
     check('station' in x_dict, "x_dict contains 'station'")
-    check(x_dict['task'].shape[-1] == configs.hidden_dim,
-          f"Task embedding dim = {configs.hidden_dim}")
+    check(x_dict['task'].shape[-1] == cfg.configs.hidden_dim,
+          f"Task embedding dim = {cfg.configs.hidden_dim}")
     check(global_context.dim() == 2, "global_context is 2D [B, Dim]")
 
 
 def test_critic_value():
     print("\n--- test_critic_value ---")
     DATA = os.path.join(ROOT_DIR, "data", "290.csv")
-    configs.n_w = 40
-    configs.n_m = 5
+    cfg.cfg.configs.n_w = 40
+    cfg.cfg.configs.n_m = 5
 
     env = AirLineEnv_Graph(data_path_or_dir=DATA, seed=42)
     state = env.reset()
 
     device = torch.device("cpu")
-    model = HBGATPN(configs.configs).to(device)
+    model = HBGATPN(cfg.configs).to(device)
     model.eval()
 
     with torch.no_grad():
@@ -184,8 +184,8 @@ def test_critic_value():
 def test_select_action_no_grad():
     print("\n--- test_select_action_no_grad ---")
     DATA = os.path.join(ROOT_DIR, "data", "290.csv")
-    configs.n_w = 40
-    configs.n_m = 5
+    cfg.cfg.configs.n_w = 40
+    cfg.cfg.configs.n_m = 5
 
     env = AirLineEnv_Graph(data_path_or_dir=DATA, seed=42)
     state = env.reset()
@@ -211,8 +211,8 @@ def test_select_action_no_grad():
 def test_select_action_deterministic_vs_stochastic():
     print("\n--- test_select_action_deterministic_vs_stochastic ---")
     DATA = os.path.join(ROOT_DIR, "data", "290.csv")
-    configs.n_w = 40
-    configs.n_m = 5
+    cfg.cfg.configs.n_w = 40
+    cfg.cfg.configs.n_m = 5
     torch.manual_seed(42)
     np.random.seed(42)
 
@@ -247,8 +247,8 @@ def test_select_action_deterministic_vs_stochastic():
 def test_ppo_update_no_nan():
     print("\n--- test_ppo_update_no_nan ---")
     DATA = os.path.join(ROOT_DIR, "data", "290.csv")
-    configs.n_w = 40
-    configs.n_m = 5
+    cfg.cfg.configs.n_w = 40
+    cfg.cfg.configs.n_m = 5
 
     env = AirLineEnv_Graph(data_path_or_dir=DATA, seed=42)
 
@@ -298,9 +298,9 @@ def test_ppo_update_no_nan():
 def test_parameters_change_after_update():
     print("\n--- test_parameters_change_after_update ---")
     DATA = os.path.join(ROOT_DIR, "data", "290.csv")
-    configs.n_w = 40
-    configs.n_m = 5
-    configs.use_schedule_free = False
+    cfg.cfg.configs.n_w = 40
+    cfg.cfg.configs.n_m = 5
+    cfg.cfg.configs.use_schedule_free = False
 
     env = AirLineEnv_Graph(data_path_or_dir=DATA, seed=42)
 
@@ -350,14 +350,14 @@ def test_parameters_change_after_update():
 def test_model_encoder_no_nan():
     print("\n--- test_model_encoder_no_nan ---")
     DATA = os.path.join(ROOT_DIR, "data", "290.csv")
-    configs.n_w = 40
-    configs.n_m = 5
+    cfg.cfg.configs.n_w = 40
+    cfg.cfg.configs.n_m = 5
 
     env = AirLineEnv_Graph(data_path_or_dir=DATA, seed=42)
     state = env.reset()
 
     device = torch.device("cpu")
-    model = HBGATPN(configs.configs).to(device)
+    model = HBGATPN(cfg.configs).to(device)
 
     state_d = state.to(device)
     x_dict_e = model.embedder(state_d.x_dict)

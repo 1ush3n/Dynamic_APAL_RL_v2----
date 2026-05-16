@@ -407,8 +407,12 @@ class PPOAgent:
         avg_policy_loss = 0
         avg_value_loss = 0
         avg_entropy_loss = 0
+        avg_task_entropy = 0
+        avg_station_entropy = 0
+        avg_team_entropy = 0
         update_counts = 0
         approx_kls = []
+        explained_vars = []
         
         if self.use_schedule_free:
              self.optimizer.train()
@@ -447,7 +451,7 @@ class PPOAgent:
                 
                 task_dist = Categorical(logits=task_logits)
                 task_lp = task_dist.log_prob(batch.y_task)
-                entropy = task_dist.entropy()
+                task_entropy = task_dist.entropy()
                 
                 # B. Station LogProb
                 batch_indices = torch.arange(batch.y_task.size(0)).to(self.device)
@@ -467,11 +471,12 @@ class PPOAgent:
                 
                 station_dist = Categorical(logits=station_logits)
                 station_lp = station_dist.log_prob(batch.y_station)
-                entropy += station_dist.entropy()
+                station_entropy = station_dist.entropy()
                 
                 # C. Worker Team LogProb
                 worker_x, w_p_mask = to_dense_batch(x_dict['worker'], batch['worker'].batch)
                 team_lp = torch.zeros_like(task_lp)
+                team_entropy = torch.zeros_like(task_entropy)
                 
                 if hasattr(batch, 'y_worker_mask'):
                      d_w_mask, _ = to_dense_batch(batch.y_worker_mask.float(), batch['worker'].batch)
@@ -517,7 +522,7 @@ class PPOAgent:
                     dist = Categorical(logits=logits)
                     step_lp = dist.log_prob(torch.clamp(target, min=0)) 
                     team_lp[valid_step] += step_lp[valid_step]
-                    entropy[valid_step] += dist.entropy()[valid_step]
+                    team_entropy[valid_step] += dist.entropy()[valid_step]
                     
                     # Update current_team_emb
                     valid_b_indices = torch.nonzero(valid_step).squeeze(-1)
@@ -542,6 +547,7 @@ class PPOAgent:
                     curr_mask[valid_b_indices, target[valid_step]] = True
                             
                 total_lp = task_lp + station_lp + team_lp
+                entropy = task_entropy + station_entropy + team_entropy
                 
                 # LogProb Clipping, 防止后续的 torch.exp 发生指数散度爆炸
                 total_lp = torch.clamp(total_lp, min=-20.0, max=2.0)
@@ -563,7 +569,13 @@ class PPOAgent:
                 ratios = torch.exp(total_lp - batch.y_logprob.view(-1))
                 
                 # Use GAE advantages if available, else batch.y_reward - state_values (MC fallback)
-                b_adv = batch.y_advantage.view(-1) if hasattr(batch, 'y_advantage') else (batch.y_reward.view(-1) - state_values.detach())
+                b_reward = batch.y_reward.view(-1)
+                b_adv = batch.y_advantage.view(-1) if hasattr(batch, 'y_advantage') else (b_reward - state_values.detach())
+                
+                # Calculate Explained Variance
+                var_y = torch.var(b_reward)
+                exp_var = 1.0 - torch.var(b_reward - state_values.detach()) / (var_y + 1e-8)
+                explained_vars.append(exp_var.item())
                 
                 # 动态衰减探索上限
                 progress = min(1.0, self.current_step / max(1, self.total_timesteps))
@@ -586,7 +598,6 @@ class PPOAgent:
                 
                 c_pol = configs.c_policy
                 
-                b_reward = batch.y_reward.view(-1)
                 value_loss = c_val * F.smooth_l1_loss(state_values, b_reward, beta=5.0)
                 entropy_loss = -c_ent * entropy.mean()
                 
@@ -618,6 +629,9 @@ class PPOAgent:
                 avg_policy_loss += policy_loss.item()
                 avg_value_loss += F.smooth_l1_loss(state_values, b_reward, beta=5.0).item()
                 avg_entropy_loss += entropy.mean().item()
+                avg_task_entropy += task_entropy.mean().item()
+                avg_station_entropy += station_entropy.mean().item()
+                avg_team_entropy += team_entropy.mean().item()
                 total_batches_diagnosed += 1
             
             # 尽早触发 early stopping，防止退化
@@ -647,12 +661,19 @@ class PPOAgent:
                 for ema_param, param in zip(self.ema_policy.parameters(), self.policy.parameters()):
                     ema_param.data.copy_(alpha * ema_param.data + (1.0 - alpha) * param.data)
                 
+        mean_exp_var = sum(explained_vars) / len(explained_vars) if explained_vars else 0.0
+        
         metrics = {
             'Loss/Total': avg_loss / total_batches_diagnosed if total_batches_diagnosed > 0 else 0,
             'Loss/Policy': avg_policy_loss / total_batches_diagnosed if total_batches_diagnosed > 0 else 0,
             'Loss/Value': avg_value_loss / total_batches_diagnosed if total_batches_diagnosed > 0 else 0,
             'Loss/Entropy': avg_entropy_loss / total_batches_diagnosed if total_batches_diagnosed > 0 else 0,
-            'Loss/ApproxKL': mean_kl,
+            'Entropy/Task': avg_task_entropy / total_batches_diagnosed if total_batches_diagnosed > 0 else 0,
+            'Entropy/Station': avg_station_entropy / total_batches_diagnosed if total_batches_diagnosed > 0 else 0,
+            'Entropy/WorkerTeam': avg_team_entropy / total_batches_diagnosed if total_batches_diagnosed > 0 else 0,
+            'Critic/Explained_Variance': mean_exp_var,
+            'Policy/ApproxKL': mean_kl,
+            'Policy/Meltdown_Count': kl_exceeded_count,
             'Train/LearningRate': self.optimizer.param_groups[0]['lr']
         }
         return metrics

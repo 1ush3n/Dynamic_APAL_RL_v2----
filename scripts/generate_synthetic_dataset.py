@@ -85,6 +85,8 @@ def generate(template_path, target_length, seed):
                 
     new_rows = []
     added_count = 0
+    insertions = {idx: [] for idx in df.index}
+    
     while added_count < num_to_add and len(current_edges) > 0:
         edge_idx = random.randint(0, len(current_edges) - 1)
         node_A, node_B, df_idx_B = current_edges.pop(edge_idx)
@@ -108,10 +110,16 @@ def generate(template_path, target_length, seed):
             b_preds_list.remove(node_A)
             b_preds_list.append(node_N)
             df.at[df_idx_B, '紧前工序AO号'] = ','.join(b_preds_list)
-        added_count += 1
+            insertions[df_idx_B].append(new_row)
+            added_count += 1
         
-    if new_rows:
-        df = pd.concat([df, pd.DataFrame(new_rows)], ignore_index=True)
+    new_df_data = []
+    for idx, row in df.iterrows():
+        if idx in insertions:
+            new_df_data.extend(insertions[idx])
+        new_df_data.append(row.to_dict())
+        
+    df = pd.DataFrame(new_df_data)
         
     G2 = nx.DiGraph()
     for idx, row in df.iterrows():
@@ -122,17 +130,40 @@ def generate(template_path, target_length, seed):
             p = p.strip()
             if p:
                 G2.add_edge(p, u)
+    import tempfile
+    from data_loader import load_data
     try:
-        list(nx.topological_sort(G2))
-        return True
-    except nx.NetworkXUnfeasible:
-        cycle = nx.find_cycle(G2, orientation="original")
-        print(f"Cycle in seed {seed}:", cycle)
-        return False
+        # 使用 data_loader 的严格校验
+        with tempfile.NamedTemporaryFile(suffix='.csv', delete=False) as f:
+            tmp_path = f.name
+        df.to_csv(tmp_path, index=False, encoding='utf-8-sig')
+        load_data(tmp_path)
+        os.remove(tmp_path)
+        return df
+    except Exception as e:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        print(f"Validation failed for seed {seed}: {e}")
+        return None
 
 if __name__ == "__main__":
-    fails = 0
-    for i in range(100):
-        if not generate('data/715.csv', random.randint(200, 500), i):
-            fails += 1
-    print(f"Total fails: {fails}/100")
+    out_dir = "data/random_datasets"
+    os.makedirs(out_dir, exist_ok=True)
+    
+    generated = 0
+    seed = 0
+    print(f"开始生成 50 个合法的合成数据集到 {out_dir} ...")
+    
+    while generated < 50:
+        target_len = random.randint(200, 500)
+        df = generate('data/715.csv', target_len, seed)
+        if df is not None:
+            # 文件名包含节点数量和随机种子
+            filename = f"syn_{len(df)}_{seed}.csv"
+            out_path = os.path.join(out_dir, filename)
+            df.to_csv(out_path, index=False, encoding='utf-8-sig')
+            print(f"[{generated+1}/50] 成功生成: {filename} (包含 {len(df)} 个工序)")
+            generated += 1
+        seed += 1
+        
+    print("生成完成！")

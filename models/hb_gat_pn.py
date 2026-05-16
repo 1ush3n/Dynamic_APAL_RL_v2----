@@ -5,6 +5,21 @@ from torch_geometric.data import HeteroData
 from torch_geometric.nn import HeteroConv, GATv2Conv, Linear, global_mean_pool, global_max_pool
 
 # ---------------------------------------------------------------------------
+# 辅助函数: 动态获取激活函数 (防止 ReLU 死亡)
+# ---------------------------------------------------------------------------
+def get_activation():
+    from configs import configs
+    if getattr(configs, 'use_leaky_relu', True):
+        return nn.LeakyReLU(0.1)
+    return nn.ReLU()
+
+def apply_activation(x):
+    from configs import configs
+    if getattr(configs, 'use_leaky_relu', True):
+        return F.leaky_relu(x, negative_slope=0.1)
+    return F.relu(x)
+
+# ---------------------------------------------------------------------------
 # 特征嵌入模块 (Feature Embedder)
 # 作用: 将原始异构节点特征投影到统一的隐藏层维度
 # ---------------------------------------------------------------------------
@@ -15,17 +30,17 @@ class FeatureEmbedder(nn.Module):
         self.task_emb = nn.Sequential(
             nn.Linear(config.task_feat_dim, config.hidden_dim),
             nn.LayerNorm(config.hidden_dim),
-            nn.ReLU()
+            get_activation()
         )
         self.worker_emb = nn.Sequential(
             nn.Linear(config.worker_feat_dim, config.hidden_dim),
             nn.LayerNorm(config.hidden_dim),
-            nn.ReLU()
+            get_activation()
         )
         self.station_emb = nn.Sequential(
             nn.Linear(config.station_feat_dim, config.hidden_dim),
             nn.LayerNorm(config.hidden_dim),
-            nn.ReLU()
+            get_activation()
         )
 
     def forward(self, x_dict):
@@ -50,6 +65,7 @@ class HeteroGATEncoder(nn.Module):
     def __init__(self, config):
         super().__init__()
         self.layers = nn.ModuleList()
+        self.norms = nn.ModuleList()
         
         for _ in range(config.num_gat_layers):
             conv = HeteroConv({
@@ -67,16 +83,28 @@ class HeteroGATEncoder(nn.Module):
             }, aggr='sum')
             self.layers.append(conv)
             
+            # [新增] 图卷积层的稳压器 (LayerNorm)
+            self.norms.append(nn.ModuleDict({
+                'task': nn.LayerNorm(config.hidden_dim),
+                'worker': nn.LayerNorm(config.hidden_dim),
+                'station': nn.LayerNorm(config.hidden_dim)
+            }))
+            
     def forward(self, x_dict, edge_index_dict):
-        for conv in self.layers:
+        for i, conv in enumerate(self.layers):
             x_dict_out = conv(x_dict, edge_index_dict)
+            norm_dict = self.norms[i]
             
             # HeteroConv 只返回作为 Edge 终点的节点更新。
             # 必须手动保留未更新的节点（残差连接 + 身份映射）。
             x_dict_new = {k: v for k, v in x_dict.items()}
             
             for key, x in x_dict_out.items():
-                x = F.relu(x)
+                if key in norm_dict:
+                    x = norm_dict[key](x) # [新增] Post-Norm 归一化防暴击
+                
+                x = apply_activation(x) # [修改] 支持 LeakyReLU
+                
                 if key in x_dict:
                     # 残差连接 (Residual Connection)
                     x = x + x_dict[key] 
@@ -267,15 +295,17 @@ class HBGATPN(nn.Module):
         self.critic_encoder = HeteroGATEncoder(config)
         
         from configs import configs
-        # Attention Pooling Optimization
+        # Attention Pooling Optimization (加装防暴击稳压器)
         self.station_attn = nn.Sequential(
             nn.Linear(config.hidden_dim, 32),
-            nn.ReLU(),
+            nn.LayerNorm(32),
+            get_activation(),
             nn.Linear(32, 1)
         )
         self.task_worker_attn = nn.Sequential(
             nn.Linear(config.hidden_dim, 32),
-            nn.ReLU(),
+            nn.LayerNorm(32),
+            get_activation(),
             nn.Linear(32, 1)
         )
         
@@ -283,7 +313,8 @@ class HBGATPN(nn.Module):
         
         self.critic = nn.Sequential(
             nn.Linear(c_dim, 64),
-            nn.ReLU(),
+            nn.LayerNorm(64),
+            get_activation(),
             nn.Linear(64, 1)
         )
         
