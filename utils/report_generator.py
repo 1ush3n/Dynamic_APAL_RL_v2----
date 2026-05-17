@@ -74,11 +74,11 @@ class TrainingReporter:
             sch = best_record['best_sch']
             if sch:
                 count = 0
-                for action in sch:
+                for (tid, sid, team, start, end) in sch:
                     if count >= 30: # limit to avoid huge reports
                         f.write("... (截断显示前 30 个操作)\n")
                         break
-                    f.write(f"Station {action['station']} -> Task {action['task']} by Worker {action['worker']}\n")
+                    f.write(f"Station {sid} -> Task {tid} by Team {team} [{start:.1f} - {end:.1f}]\n")
                     count += 1
             else:
                 f.write("暂无有效调度序列。\n")

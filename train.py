@@ -508,8 +508,8 @@ def train(args):
                     os.makedirs(trace_dir, exist_ok=True)
                     trace_path = os.path.join(trace_dir, "best_schedule_trace.txt")
                     with open(trace_path, "w", encoding="utf-8") as f:
-                        for item in best_sch:
-                            f.write(f"Station: {item['station']} \t| Task: {item['task']:04d} \t| Worker: {item['worker']} \t| Team: {item['team']}\n")
+                        for (tid, sid, team, start, end) in best_sch:
+                            f.write(f"Station: {sid} \t| Task: {tid:04d} \t| Team: {team} \t| Start: {start:.1f} \t| End: {end:.1f}\n")
                             
                     if best_sch:
                         tasks_data = []

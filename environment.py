@@ -700,6 +700,8 @@ class AirLineEnv_Graph(gym.Env):
         # F. 终局结算 (Final Cleansing)
         done = (len(self.assigned_tasks) == self.num_tasks)
         
+        if getattr(self, 'skip_obs_building', False):
+            return None, reward, done, {}
         return self._get_observation(), reward, done, {}
 
     def _advance_time(self):

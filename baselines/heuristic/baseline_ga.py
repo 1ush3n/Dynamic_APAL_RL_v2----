@@ -42,6 +42,7 @@ class GeneticAlgorithmScheduler:
         
         # 预先重置环境以获得拓扑字典
         self.env.reset()
+        self.env.skip_obs_building = True
         
         # 预存所有任务的合法依赖关系以保障生成合法的拓扑序列
         self.predecessors = env.predecessors
@@ -67,8 +68,8 @@ class GeneticAlgorithmScheduler:
         使用沙盒仿真模拟这条染色体的调度逻辑，返回适应度 (makespan)
         越小越好。
         """
-        # 利用 deepcopy 隔离环境状态，使得多条染色体独立模拟
-        sim_env = copy.deepcopy(self.env)
+        # 直接重置共享环境，避免巨大的 PyTorch/PyG deepcopy 开销
+        sim_env = self.env
         sim_env.reset() # Soft reset
         
         seq_prefs = np.array(individual['seq_pref'])
@@ -306,7 +307,7 @@ if __name__ == "__main__":
     if not os.path.exists(data_path) and os.path.exists(os.path.join(os.getcwd(), data_path)):
          data_path = os.path.join(os.getcwd(), data_path)
          
-    env = AirLineEnv_Graph(data_path=data_path, seed=2026)
+    env = AirLineEnv_Graph(data_path_or_dir=data_path, seed=2026)
     
     ga_solver = GeneticAlgorithmScheduler(env, pop_size=args.pop_size, max_gen=args.max_gen)
     ga_solver.run()
