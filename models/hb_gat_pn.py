@@ -19,6 +19,12 @@ def apply_activation(x):
         return F.leaky_relu(x, negative_slope=0.1)
     return F.relu(x)
 
+def get_layer_norm(dim):
+    from configs import configs
+    if getattr(configs, 'use_layer_norm', True):
+        return nn.LayerNorm(dim)
+    return nn.Identity()
+
 # ---------------------------------------------------------------------------
 # 特征嵌入模块 (Feature Embedder)
 # 作用: 将原始异构节点特征投影到统一的隐藏层维度
@@ -29,17 +35,17 @@ class FeatureEmbedder(nn.Module):
         # 为每种节点类型定义一个 MLP 
         self.task_emb = nn.Sequential(
             nn.Linear(config.task_feat_dim, config.hidden_dim),
-            nn.LayerNorm(config.hidden_dim),
+            get_layer_norm(config.hidden_dim),
             get_activation()
         )
         self.worker_emb = nn.Sequential(
             nn.Linear(config.worker_feat_dim, config.hidden_dim),
-            nn.LayerNorm(config.hidden_dim),
+            get_layer_norm(config.hidden_dim),
             get_activation()
         )
         self.station_emb = nn.Sequential(
             nn.Linear(config.station_feat_dim, config.hidden_dim),
-            nn.LayerNorm(config.hidden_dim),
+            get_layer_norm(config.hidden_dim),
             get_activation()
         )
 
@@ -85,9 +91,9 @@ class HeteroGATEncoder(nn.Module):
             
             # [新增] 图卷积层的稳压器 (LayerNorm)
             self.norms.append(nn.ModuleDict({
-                'task': nn.LayerNorm(config.hidden_dim),
-                'worker': nn.LayerNorm(config.hidden_dim),
-                'station': nn.LayerNorm(config.hidden_dim)
+                'task': get_layer_norm(config.hidden_dim),
+                'worker': get_layer_norm(config.hidden_dim),
+                'station': get_layer_norm(config.hidden_dim)
             }))
             
     def forward(self, x_dict, edge_index_dict):
@@ -298,13 +304,13 @@ class HBGATPN(nn.Module):
         # Attention Pooling Optimization (加装防暴击稳压器)
         self.station_attn = nn.Sequential(
             nn.Linear(config.hidden_dim, 32),
-            nn.LayerNorm(32),
+            get_layer_norm(32),
             get_activation(),
             nn.Linear(32, 1)
         )
         self.task_worker_attn = nn.Sequential(
             nn.Linear(config.hidden_dim, 32),
-            nn.LayerNorm(32),
+            get_layer_norm(32),
             get_activation(),
             nn.Linear(32, 1)
         )
@@ -313,7 +319,7 @@ class HBGATPN(nn.Module):
         
         self.critic = nn.Sequential(
             nn.Linear(c_dim, 64),
-            nn.LayerNorm(64),
+            get_layer_norm(64),
             get_activation(),
             nn.Linear(64, 1)
         )

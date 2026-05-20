@@ -27,6 +27,7 @@ class Config:
     num_gat_layers: int = 7              # GAT 层数 (Message Passing Depth)
     num_heads: int = 4                   # 多头注意力头数 (Attention Heads)
     use_leaky_relu: bool = True          # [新增] 是否在深层网络和Critic中使用 LeakyReLU 以防止梯度消失/ReLU死亡
+    use_layer_norm: bool = True          # [新增] 是否在特征嵌入和GAT中使用 LayerNorm (关闭可能有助于保留绝对尺度差异)
     
     task_feat_dim: int = 17              # Task Node Input Features
     worker_feat_dim: int = 21            # Worker Node Input Features
