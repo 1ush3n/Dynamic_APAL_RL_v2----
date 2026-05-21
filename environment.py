@@ -276,8 +276,8 @@ class AirLineEnv_Graph(gym.Env):
         self.base_data = data
         self.obs_data = None # 将在 reset 中 clone
         
-        # 预先分配静态底座张量，避免 step 过程中不断进行内存申请
-        self.base_task_x = torch.zeros((self.num_tasks, 17))
+        # 预先分配静态底座张量，避免 step 过程中不断进行内存申请 (Task: 18 dims)
+        self.base_task_x = torch.zeros((self.num_tasks, 18))
         # [Domain Randomization] 备份只读的基础工时分布，用于后续加噪
         # [Scale Invariance] 使用内生均值时间 T_base 进行归一化，而非硬编码 100.0
         self.base_durations = dur.clone() / self.mean_task_time  
@@ -289,8 +289,8 @@ class AirLineEnv_Graph(gym.Env):
         self.base_task_x[:, 5:15] = type_onehot
         self.base_task_x[:, 16:17] = demand
         
-        # [Feature Upgrade] worker base feat + wait_time slot (10 dims now instead of 9)
-        self.base_worker_x = torch.cat([self.worker_static_feat, self.worker_skill_matrix, torch.zeros((self.num_workers, 10))], dim=1)
+        # [Feature Upgrade] worker base feat + wait_time slot (11 dims padding now, total 22 dims)
+        self.base_worker_x = torch.cat([self.worker_static_feat, self.worker_skill_matrix, torch.zeros((self.num_workers, 11))], dim=1)
         # [Feature Upgrade] station base feat + slot_wait_time + relative loads (15 dims)
         self.base_station_x = torch.zeros((self.num_stations, 15))
         
@@ -302,8 +302,12 @@ class AirLineEnv_Graph(gym.Env):
         """
         # Gymnasium seed forward compatibility
         super().reset(seed=seed, options=options)
+        # 新版 gymnasium 会将 np_random 覆盖为 np.random.Generator，
+        # 但环境内部大量使用 RandomState API（如 .rand()），因此显式回退
         if seed is not None:
-             self.np_random.seed(seed)
+            self.np_random = np.random.RandomState(seed)
+        else:
+            self.np_random = np.random.RandomState()
              
         # ====================
         # [Domain Randomization] Worker Pool Sampling
@@ -338,9 +342,9 @@ class AirLineEnv_Graph(gym.Env):
         self.worker_skill_matrix = self.full_worker_skill_matrix[w_indices]
         self.worker_static_feat = torch.tensor(self.worker_efficiency, dtype=torch.float).unsqueeze(1)
         
-        # 重建动态的 base_worker_x (维度随 num_workers 变化)
-        # 1(efficiency) + 10(skills) + 10(Padding: 1 wait, 1 free, 8 locks) = 21 dims
-        self.base_worker_x = torch.cat([self.worker_static_feat, self.worker_skill_matrix, torch.zeros((self.num_workers, 10))], dim=1)
+        # 重建动态的 base_worker_x (维度随 num_workers 变化, 增加至 22 维以容纳疲劳因子)
+        # 1(efficiency) + 10(skills) + 11(Padding: 1 wait, 1 free, 8 locks, 1 fatigue) = 22 dims
+        self.base_worker_x = torch.cat([self.worker_static_feat, self.worker_skill_matrix, torch.zeros((self.num_workers, 11))], dim=1)
         
         # 重置运行状态张量
         self.current_time = 0.0
@@ -351,27 +355,78 @@ class AirLineEnv_Graph(gym.Env):
         self.station_wall_clock.fill(0.0)
         self.event_queue = EventQueue(max_size=10000)
         
-        # [Dynamic Events] 工人缺勤事件注入
+        # [Dynamic Events] 新增扰动状态变量初始化
+        self.station_available_slots = np.full(self.num_stations, configs.max_slots_per_station, dtype=int)
+        self.task_material_ready = np.zeros(self.num_tasks, dtype=float)
+        self.worker_cumulative_work = np.zeros(self.num_workers, dtype=float)
+        self.worker_fatigue_factor = np.ones(self.num_workers, dtype=float)
+        self.worker_last_busy_end = np.zeros(self.num_workers, dtype=float)
+        
+        # [Dynamic Events] 事件注入域
         if getattr(configs, 'enable_dynamic_events', False):
-            prob_base = getattr(configs, 'prob_worker_absent_base', 0.0)
+            typical_horizon = 200.0 # 假设典型工程在 200 小时内
             
-            # 训练时随机波动概率，测试/推理时使用基础配置
+            # ① 工人缺勤事件注入
+            prob_base_absent = getattr(configs, 'prob_worker_absent_base', 0.0)
             if randomize_duration or randomize_workers:
-                prob_max = getattr(configs, 'prob_worker_absent_max', 0.15)
-                p_absent = self.np_random.uniform(prob_base, max(prob_base, prob_max))
+                prob_max_absent = getattr(configs, 'prob_worker_absent_max', 0.15)
+                p_absent = self.np_random.uniform(prob_base_absent, max(prob_base_absent, prob_max_absent))
             else:
-                p_absent = prob_base
+                p_absent = prob_base_absent
                 
             if p_absent > 0:
                 absent_workers = np.where(self.np_random.rand(self.num_workers) < p_absent)[0]
-                dur_min = getattr(configs, 'absence_duration_min', 1.0)
-                dur_max = getattr(configs, 'absence_duration_max', 15.0)
-                typical_horizon = 200.0 # 假设典型工程在 200 小时内
-                
+                dur_min = getattr(configs, 'absence_duration_min', 10.0)
+                dur_max = getattr(configs, 'absence_duration_max', 50.0)
                 for w in absent_workers:
-                    leave_time = self.np_random.uniform(0, typical_horizon)
+                    leave_time = self.np_random.uniform(0.0, typical_horizon)
                     duration = self.np_random.uniform(dur_min, dur_max)
                     self.event_queue.push(Event(leave_time, EventType.WORKER_LEAVE, {'worker_id': int(w), 'duration': float(duration)}))
+            
+            # ② 工位故障与恢复事件注入
+            if getattr(configs, 'enable_station_breakdown', False):
+                prob_base_breakdown = getattr(configs, 'prob_station_breakdown_base', 0.0)
+                if randomize_duration or randomize_workers:
+                    prob_max_breakdown = getattr(configs, 'prob_station_breakdown_max', 0.10)
+                    p_breakdown = self.np_random.uniform(prob_base_breakdown, max(prob_base_breakdown, prob_max_breakdown))
+                else:
+                    p_breakdown = prob_base_breakdown
+                    
+                if p_breakdown > 0:
+                    breakdown_stations = np.where(self.np_random.rand(self.num_stations) < p_breakdown)[0]
+                    dur_min_bd = getattr(configs, 'breakdown_duration_min', 5.0)
+                    dur_max_bd = getattr(configs, 'breakdown_duration_max', 30.0)
+                    lost_min = getattr(configs, 'breakdown_lost_slots_min', 1)
+                    lost_max = getattr(configs, 'breakdown_lost_slots_max', 3)
+                    for s in breakdown_stations:
+                        breakdown_time = self.np_random.uniform(0.0, typical_horizon)
+                        duration = self.np_random.uniform(dur_min_bd, dur_max_bd)
+                        lost_slots = self.np_random.randint(lost_min, lost_max + 1)
+                        # 保证故障后至少剩 1 个 slot
+                        lost_slots = min(lost_slots, configs.max_slots_per_station - 1)
+                        if lost_slots > 0:
+                            self.event_queue.push(Event(breakdown_time, EventType.STATION_BREAKDOWN, 
+                                                        {'station_id': int(s), 'lost_slots': int(lost_slots), 'duration': float(duration)}))
+                            self.event_queue.push(Event(breakdown_time + duration, EventType.STATION_RECOVER, 
+                                                        {'station_id': int(s), 'lost_slots': int(lost_slots)}))
+
+            # ③ 物料延迟到达注入
+            if getattr(configs, 'enable_material_delay', False):
+                prob_base_delay = getattr(configs, 'prob_material_delay_base', 0.0)
+                if randomize_duration or randomize_workers:
+                    prob_max_delay = getattr(configs, 'prob_material_delay_max', 0.10)
+                    p_delay = self.np_random.uniform(prob_base_delay, max(prob_base_delay, prob_max_delay))
+                else:
+                    p_delay = prob_base_delay
+                    
+                if p_delay > 0:
+                    delayed_tasks = np.where(self.np_random.rand(self.num_tasks) < p_delay)[0]
+                    delay_min = getattr(configs, 'material_delay_min', 5.0)
+                    delay_max = getattr(configs, 'material_delay_max', 40.0)
+                    for t in delayed_tasks:
+                        delay_time = self.np_random.uniform(delay_min, delay_max)
+                        self.task_material_ready[t] = delay_time
+                        self.event_queue.push(Event(delay_time, EventType.MATERIAL_ARRIVE, {'task_id': int(t)}))
         
         # [Slot Model] - 记录每个站位中各并行工序的预计完成时间，用于计算等待延迟
         # 小顶堆：记录每个站位中各并行工序的预计完成时间，用于计算等待延迟
@@ -415,7 +470,8 @@ class AirLineEnv_Graph(gym.Env):
         # 动态篡改工时
         if randomize_duration:
             rnd_range = configs.dur_random_range
-            noise = torch.ones_like(self.base_durations).uniform_(1.0 - rnd_range, 1.0 + rnd_range)
+            noise_np = self.np_random.uniform(1.0 - rnd_range, 1.0 + rnd_range, size=self.base_durations.shape)
+            noise = torch.tensor(noise_np, dtype=torch.float, device=self.base_durations.device)
             perturbed_durations = self.base_durations * noise
             
             # 刷新模型底层观测到的图静态信息区 (Task_x[0])
@@ -512,10 +568,10 @@ class AirLineEnv_Graph(gym.Env):
                 
         return max_allowed
 
-    def calculate_duration(self, task_id, team_indices):
+    def calculate_duration(self, task_id, team_indices, start_time_est=None):
         """
         非线性工时计算逻辑:
-        T_real = (T_std * N_demand) / (Sum(Eff_i) * Synergy_Factor)
+        T_real = (T_std * N_demand) / (Sum(Eff_i * Fatigue_i) * Synergy_Factor)
         
         Synergy Factor (协同系数): 
         人数越多，沟通成本越高，效率会有折扣。
@@ -528,8 +584,11 @@ class AirLineEnv_Graph(gym.Env):
         n_act = len(team_indices)
         if n_act == 0: return float('inf')
         
-        # 效率求和
-        sum_efficiency = sum(self.worker_efficiency[w] for w in team_indices)
+        # 效率求和 (加入动态疲劳系数计算)
+        sum_efficiency = 0.0
+        for w in team_indices:
+            fatigue_f = self.get_current_fatigue_factor(w, start_time_est if start_time_est is not None else self.current_time)
+            sum_efficiency += self.worker_efficiency[w] * fatigue_f
         
         # 协同折扣
         syn_factor = 0.95 ** (n_act - 1)
@@ -542,11 +601,13 @@ class AirLineEnv_Graph(gym.Env):
     def _get_station_earliest_available_time(self, sid, min_start_time, duration):
         """
         寻找最早的起步时间 T (T >= min_start_time)，使得在 [T, T+duration] 期间，
-        站位 sid 的并发任务数严格低于 max_slots (即放入新任务后不超过 max_slots)。
+        站位 sid 的并发任务数严格低于 allowed_slots。
         """
         max_slots = getattr(configs, 'max_slots_per_station', 3)
+        allowed_slots = self.station_available_slots[sid] if hasattr(self, 'station_available_slots') else max_slots
+        
         intervals = [(at[3], at[4]) for at in self.assigned_tasks if at[1] == sid]
-        if len(intervals) < max_slots:
+        if len(intervals) < allowed_slots:
             return min_start_time
             
         candidate_times = [min_start_time] + [ed for (_, ed) in intervals if ed >= min_start_time]
@@ -570,7 +631,7 @@ class AirLineEnv_Graph(gym.Env):
             is_valid = True
             for pos, val in endpoints:
                 cur_overlap += val
-                if cur_overlap >= max_slots:
+                if cur_overlap >= allowed_slots:
                     is_valid = False
                     break
             
@@ -610,8 +671,8 @@ class AirLineEnv_Graph(gym.Env):
         prev_makespan = self._get_estimated_cmax()
         prev_std = np.std(self.station_loads)
         
-        # 1. 执行逻辑
-        duration = self.calculate_duration(task_id, team)
+        # [Dynamic Events] 尝试注入工时扰动
+        self._try_inject_online_duration_perturb()
         
         # ==========================================
         # [Forward Allocation Engine]
@@ -631,18 +692,24 @@ class AirLineEnv_Graph(gym.Env):
 
         # 结合基本条件，计算进入工位的【最低期望起始点】
         min_start_bound = max(self.current_time, team_ready_time, pred_ready_time)
+        
+        # 3. 计算真实执行工时 (考虑工人在此起步时间时的疲劳恢复)
+        duration = self.calculate_duration(task_id, team, start_time_est=min_start_bound)
 
-        # [NEW] 3. 站位槽位腾出时间 (解决超并发重叠，使用 Sweep Line)
+        # [NEW] 4. 站位槽位腾出时间 (解决超并发重叠，使用 Sweep Line)
         station_ready_time = min_start_bound
         if station_id >= 0:
             station_ready_time = self._get_station_earliest_available_time(station_id, min_start_bound, duration)
             
-        # 4. 四者取大，得到实际安排进时间表里的开工时刻
+        # 5. 四者取大，得到实际安排进时间表里的开工时刻
         start_time = max(min_start_bound, station_ready_time)
         finish_time = start_time + duration
         
         # 更新工人状态与站位绑定
         for w in team:
+            # [Fatigue Update] 物理更新疲劳状态
+            self._update_worker_fatigue(w, start_time, finish_time)
+            
             self.worker_free_time[w] = finish_time
             if self.worker_locks[w] == 0 and station_id != -1:
                 self.worker_locks[w] = station_id + 1
@@ -688,8 +755,22 @@ class AirLineEnv_Graph(gym.Env):
         coef_makespan = configs.r_coef_makespan
         coef_std = configs.r_coef_std
         
-        # 将原有的 terminal 扣除分摊到每一步的改变中，物理意义为“损失了相当于几个平均任务的时间”
-        reward = -(coef_makespan * norm_delta_makespan) - (coef_std * norm_delta_std)
+        base_penalty = -(coef_makespan * norm_delta_makespan) - (coef_std * norm_delta_std)
+        
+        # 关键路径激励 (Critical Path Incentive)
+        # 如果调度的是关键路径任务且全局开关开启，我们在进度奖励上分配更高的权重，激励智能体优先排关键路径工序
+        use_cpm = getattr(configs, 'enable_cpm_reward', True)
+        is_task_critical = (self.is_critical[task_id] if (hasattr(self, 'is_critical') and self.is_critical is not None) else False) and use_cpm
+        
+        if getattr(configs, 'use_dense_progress_reward', False):
+            delta_progress = 1.0 / self.num_tasks
+            progress_multiplier = 2.0 if is_task_critical else 1.0
+            norm_delta_progress = delta_progress * 100.0 * progress_multiplier
+            coef_progress = getattr(configs, 'r_coef_progress', 1.0)
+            reward = base_penalty + (coef_progress * norm_delta_progress)
+        else:
+            critical_bonus = 0.5 if is_task_critical else 0.0
+            reward = base_penalty + critical_bonus
         
         # 单步奖励硬截断，防止梯度极值爆炸
         reward = np.clip(reward, -50.0, 50.0)
@@ -752,6 +833,20 @@ class AirLineEnv_Graph(gym.Env):
                     self.event_queue.push(Event(self.worker_free_time[w], EventType.WORKER_RETURN, {'worker_id': w}))
                 elif ev.type == EventType.WORKER_RETURN:
                     # 仅作为时钟锚点，什么也不需要做，ActionMasker 会自动发现他 free 了
+                    pass
+                elif ev.type == EventType.STATION_BREAKDOWN:
+                    sid = ev.data['station_id']
+                    lost = ev.data['lost_slots']
+                    self.station_available_slots[sid] = max(1, self.station_available_slots[sid] - lost)
+                elif ev.type == EventType.STATION_RECOVER:
+                    sid = ev.data['station_id']
+                    lost = ev.data['lost_slots']
+                    self.station_available_slots[sid] = min(configs.max_slots_per_station, self.station_available_slots[sid] + lost)
+                elif ev.type == EventType.DURATION_PERTURB:
+                    # 已经在 step 起始处以即时形式进行了前瞻性修改以影响 duration 计算
+                    pass
+                elif ev.type == EventType.MATERIAL_ARRIVE:
+                    # 仅作为时钟唤醒锚点，ActionMasker 在此时间点之后会自动解锁对应的物料限制
                     pass
             
             # 2. 0工时任务穿透逻辑 (Zero-Duration Penetration)
@@ -833,6 +928,11 @@ class AirLineEnv_Graph(gym.Env):
         task_x = self.base_task_x.clone()
         task_x[:, 1:5] = 0.0 # reset status
         task_x[torch.arange(self.num_tasks), self.task_status + 1] = 1.0 # set status (offset by 1 to skip duration)
+        
+        # [Dynamic Events] 物料延迟到达特征写入第 [17] 维 (wait_time / mean_task_time)
+        wait_times_t = np.maximum(0, self.task_material_ready - self.current_time)
+        task_x[:, 17] = torch.tensor(wait_times_t, dtype=torch.float) / self.mean_task_time
+        
         data['task'].x = task_x
         
         # 2. Worker Features (In-place refresh)
@@ -853,6 +953,10 @@ class AirLineEnv_Graph(gym.Env):
         lock_indices = torch.clamp(lock_indices, max=7) 
         worker_x[torch.arange(self.num_workers), 13 + lock_indices] = 1.0
         
+        # [Dynamic Events] 工人疲劳因子写入第 [21] 维 (动态 Lazy 计算，确保无滞后)
+        for w in range(self.num_workers):
+            worker_x[w, 21] = self.get_current_fatigue_factor(w, self.current_time)
+            
         data['worker'].x = worker_x
         
         # 3. Station Features (In-place refresh)
@@ -866,12 +970,16 @@ class AirLineEnv_Graph(gym.Env):
         station_x[:, 5] = torch.tensor(self.station_loads / (sum_loads + 1e-6), dtype=torch.float)
         station_x[:, 6] = torch.tensor(self.station_loads / (max_load + 1e-6), dtype=torch.float)
         
+        # [Dynamic Events] 工位当前可用槽位占比写入第 [7] 维
+        max_slots = getattr(configs, 'max_slots_per_station', 3)
+        station_x[:, 7] = torch.tensor(self.station_available_slots, dtype=torch.float) / max_slots
+        
         # [Feature Upgrade: 连续时间特征支撑排队决策]
         # 计算站位槽位释放时间
-        max_slots = getattr(configs, 'max_slots_per_station', 3)
         for s in range(self.num_stations):
             heap = self.station_task_finish_times[s]
-            if len(heap) >= max_slots:
+            allowed_slots = self.station_available_slots[s]
+            if len(heap) >= allowed_slots:
                 wait_time_s = max(0, heap[0] - self.current_time)
             else:
                 wait_time_s = 0.0
@@ -934,7 +1042,13 @@ class AirLineEnv_Graph(gym.Env):
             'assigned_tasks': copy.deepcopy(self.assigned_tasks),
             'base_worker_x': self.base_worker_x.clone(),
             'can_do_edge_index': self.obs_data['worker', 'can_do', 'task'].edge_index.clone(),
-            'dataset_idx': getattr(self, 'active_dataset_idx', 0)
+            'dataset_idx': getattr(self, 'active_dataset_idx', 0),
+            # [Dynamic Events] 保存新增状态变量
+            'station_available_slots': self.station_available_slots.copy(),
+            'task_material_ready': self.task_material_ready.copy(),
+            'worker_cumulative_work': self.worker_cumulative_work.copy(),
+            'worker_fatigue_factor': self.worker_fatigue_factor.copy(),
+            'worker_last_busy_end': self.worker_last_busy_end.copy(),
         }
         
     def rebuild_state_from_snapshot(self, snapshot):
@@ -950,6 +1064,12 @@ class AirLineEnv_Graph(gym.Env):
         task_x = ctx['base_task_x'].clone()
         task_x[:, 1:5] = 0.0
         task_x[torch.arange(ctx['num_tasks']), snapshot['task_status'] + 1] = 1.0
+        
+        # [Dynamic Events] 重建第 17 维物料准备特征
+        snap_mat = snapshot.get('task_material_ready', np.zeros(ctx['num_tasks']))
+        wait_times_t = np.maximum(0, snap_mat - snapshot['current_time'])
+        task_x[:, 17] = torch.tensor(wait_times_t, dtype=torch.float) / ctx['mean_task_time']
+        
         data['task'].x = task_x
         
         snap_num_workers = len(snapshot['worker_free_time'])
@@ -967,14 +1087,34 @@ class AirLineEnv_Graph(gym.Env):
         lock_indices = torch.tensor(snap_locks, dtype=torch.long).clamp(max=7)
         worker_x[torch.arange(snap_num_workers), 13 + lock_indices] = 1.0
         
+        # [Dynamic Events] 重建第 21 维工人疲劳因子 (Lazy 评估)
+        snap_cum = snapshot.get('worker_cumulative_work', np.zeros(snap_num_workers))
+        snap_last = snapshot.get('worker_last_busy_end', np.zeros(snap_num_workers))
+        for w in range(snap_num_workers):
+            cum_work = snap_cum[w]
+            last_end = snap_last[w]
+            if last_end > 0 and snapshot['current_time'] > last_end:
+                idle_time = snapshot['current_time'] - last_end
+                recovery_ratio = getattr(configs, 'fatigue_recovery_ratio', 0.5)
+                cum_work = max(0.0, cum_work - idle_time * recovery_ratio)
+            
+            alpha = getattr(configs, 'fatigue_threshold_hours', 4.0)
+            beta = getattr(configs, 'fatigue_decay_slope', 0.05)
+            f_min = getattr(configs, 'fatigue_efficiency_floor', 0.60)
+            overtime = max(0.0, cum_work - alpha)
+            fatigue_f = max(f_min, 1.0 - beta * overtime / (alpha * 2))
+            worker_x[w, 21] = fatigue_f
+            
         data['worker'].x = worker_x
         data['worker', 'can_do', 'task'].edge_index = snapshot['can_do_edge_index'].clone()
         
         station_x = ctx['base_station_x'].clone()
         station_x[:, 0] = torch.tensor(snapshot['station_loads'], dtype=torch.float) / max(1.0, ctx['ideal_station_load'])
         
-        # [Feature Upgrade: Wait time rebuild]
+        # [Dynamic Events] 重建第 7 维槽位占用率与释放时间计算逻辑
         max_slots = getattr(configs, 'max_slots_per_station', 3)
+        snap_slots = snapshot.get('station_available_slots', np.full(self.num_stations, max_slots))
+        station_x[:, 7] = torch.tensor(snap_slots, dtype=torch.float) / max_slots
         
         global_mobile_count = np.sum(snap_locks == 0)
         station_x[:, 2] = float(global_mobile_count) / snap_num_workers
@@ -1015,3 +1155,75 @@ class AirLineEnv_Graph(gym.Env):
         data['task', 'done_by', 'worker'].edge_index = t_w_edge
         
         return data
+
+    def get_current_fatigue_factor(self, worker_id: int, target_time: float) -> float:
+        w = worker_id
+        if not getattr(configs, 'enable_worker_fatigue', False):
+            return 1.0
+            
+        cum_work = self.worker_cumulative_work[w]
+        last_end = self.worker_last_busy_end[w]
+        
+        # 1. 动态恢复 (Lazy Evaluation)
+        if last_end > 0 and target_time > last_end:
+            idle_time = target_time - last_end
+            recovery_ratio = getattr(configs, 'fatigue_recovery_ratio', 0.5)
+            cum_work = max(0.0, cum_work - idle_time * recovery_ratio)
+            
+        # 2. 计算疲劳因子
+        alpha = getattr(configs, 'fatigue_threshold_hours', 4.0)
+        beta = getattr(configs, 'fatigue_decay_slope', 0.05)
+        f_min = getattr(configs, 'fatigue_efficiency_floor', 0.60)
+        
+        overtime = max(0.0, cum_work - alpha)
+        fatigue_factor = max(f_min, 1.0 - beta * overtime / (alpha * 2))
+        return float(fatigue_factor)
+        
+    def _update_worker_fatigue(self, worker_id: int, start_time: float, finish_time: float):
+        w = worker_id
+        if not getattr(configs, 'enable_worker_fatigue', False):
+            return
+            
+        # 1. 首先基于 start_time 更新并归档空闲恢复期间的累积工作量
+        last_end = self.worker_last_busy_end[w]
+        if last_end > 0 and start_time > last_end:
+            idle_time = start_time - last_end
+            recovery_ratio = getattr(configs, 'fatigue_recovery_ratio', 0.5)
+            self.worker_cumulative_work[w] = max(0.0, self.worker_cumulative_work[w] - idle_time * recovery_ratio)
+            
+        # 2. 累加本次工作时长
+        work_duration = finish_time - start_time
+        self.worker_cumulative_work[w] += work_duration
+        
+        # 3. 更新忙碌结束时间锚点
+        self.worker_last_busy_end[w] = finish_time
+        
+        # 4. 重新计算静态的 worker_fatigue_factor[w] 备用
+        alpha = getattr(configs, 'fatigue_threshold_hours', 4.0)
+        beta = getattr(configs, 'fatigue_decay_slope', 0.05)
+        f_min = getattr(configs, 'fatigue_efficiency_floor', 0.60)
+        
+        overtime = max(0.0, self.worker_cumulative_work[w] - alpha)
+        self.worker_fatigue_factor[w] = max(f_min, 1.0 - beta * overtime / (alpha * 2))
+
+    def _try_inject_online_duration_perturb(self):
+        if not getattr(configs, 'enable_online_duration_perturb', False):
+            return
+        prob = getattr(configs, 'online_perturb_prob_per_step', 0.02)
+        if self.np_random.rand() < prob:
+            # 随机选择 1~3 个尚未被调度的 Ready 或 Not Ready 任务进行扰动
+            unassigned_tasks = np.where(self.task_status <= 1)[0]
+            if len(unassigned_tasks) > 0:
+                num_to_perturb = self.np_random.randint(1, min(4, len(unassigned_tasks) + 1))
+                perturbed = self.np_random.choice(unassigned_tasks, num_to_perturb, replace=False)
+                factor = self.np_random.uniform(0.8, 1.5)
+                
+                # 立即应用扰动
+                for t in perturbed:
+                    self.task_static_feat[t, 0] *= factor
+                    # 刷新 base_task_x 特征以让 GNN 感知
+                    self.base_task_x[t, 0] = self.task_static_feat[t, 0] / self.mean_task_time
+                
+                # 记录进事件队列
+                self.event_queue.push(Event(self.current_time, EventType.DURATION_PERTURB, 
+                                            {'task_ids': [int(t) for t in perturbed], 'perturb_factor': float(factor)}))

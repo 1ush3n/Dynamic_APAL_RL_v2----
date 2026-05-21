@@ -72,7 +72,7 @@ def test_mini_training_single_env():
 
     torch.manual_seed(cfg.seed)
     np.random.seed(cfg.seed)
-    device = torch.device("cpu")
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     env = AirLineEnv_Graph(data_path_or_dir=DATA, seed=42)
     eval_env = AirLineEnv_Graph(data_path_or_dir=DATA, seed=2026)
@@ -173,7 +173,7 @@ def test_mini_training_multi_env():
 
     torch.manual_seed(cfg.seed)
     np.random.seed(cfg.seed)
-    device = torch.device("cpu")
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     def make_env(i):
         return AirLineEnv_Graph(data_path_or_dir=DATA, seed=42 + i)
@@ -311,7 +311,7 @@ def test_domain_randomization_training():
 
     torch.manual_seed(cfg.seed)
     np.random.seed(cfg.seed)
-    device = torch.device("cpu")
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     env = AirLineEnv_Graph(data_path_or_dir=DATA, seed=42)
     eval_env = AirLineEnv_Graph(data_path_or_dir=DATA, seed=2026)
@@ -385,7 +385,7 @@ def test_checkpoint_save_and_load():
 
     torch.manual_seed(cfg.seed)
     np.random.seed(cfg.seed)
-    device = torch.device("cpu")
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     env = AirLineEnv_Graph(data_path_or_dir=DATA, seed=42)
     state = env.reset()

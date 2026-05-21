@@ -25,7 +25,7 @@ def generate_schedule(model_path=None):
     print("--- Generating Schedule (Deterministic) ---")
     
     data_path = getattr(configs, 'data_file_path', 'data/290.csv')
-    env = AirLineEnv_Graph(data_path=data_path)
+    env = AirLineEnv_Graph(data_path_or_dir=data_path)
     print(f"Dataset: {data_path}")
     
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")

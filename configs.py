@@ -29,8 +29,8 @@ class Config:
     use_leaky_relu: bool = True          # [新增] 是否在深层网络和Critic中使用 LeakyReLU 以防止梯度消失/ReLU死亡
     use_layer_norm: bool = True          # [新增] 是否在特征嵌入和GAT中使用 LayerNorm (关闭可能有助于保留绝对尺度差异)
     
-    task_feat_dim: int = 17              # Task Node Input Features
-    worker_feat_dim: int = 21            # Worker Node Input Features
+    task_feat_dim: int = 18              # Task Node Input Features (17 -> 18, 新增物料等待时间)
+    worker_feat_dim: int = 22            # Worker Node Input Features (21 -> 22, 新增疲劳系数)
     station_feat_dim: int = 15           # Station Node Input Features
     
     # ------------------
@@ -46,10 +46,39 @@ class Config:
     # 动态事件 (Dynamic Events)
     # ------------------
     enable_dynamic_events: bool = True     # 是否在训练期间开启突发动态事件（域随机化的一部分）
+    
+    # ① 工人缺勤
     prob_worker_absent_base: float = 0.0   # 工人缺勤的基础概率（验证和推理时的默认值）
     prob_worker_absent_max: float = 0.15   # 训练时最大随机波动的缺勤概率
     absence_duration_min: float = 10.0      # 缺勤的最短时间 (小时)
     absence_duration_max: float = 50.0     # 缺勤的最长时间 (小时)
+    
+    # ② 工位故障与恢复
+    enable_station_breakdown: bool = False  # 默认关闭以防干扰已有训练
+    prob_station_breakdown_base: float = 0.0 # 每站故障基础概率 (eval时)
+    prob_station_breakdown_max: float = 0.10 # 训练时每站最大概率
+    breakdown_duration_min: float = 5.0     # 最短故障时间 (小时)
+    breakdown_duration_max: float = 30.0    # 最长故障时间 (小时)
+    breakdown_lost_slots_min: int = 1       # 最少损失槽位数
+    breakdown_lost_slots_max: int = 5       # 最多损失槽位数
+
+    # ③ 工时在线随机扰动
+    enable_online_duration_perturb: bool = False # 默认关闭
+    online_perturb_prob_per_step: float = 0.02   # 每步触发扰动的概率
+
+    # ④ 物料延迟到达
+    enable_material_delay: bool = False     # 默认关闭
+    prob_material_delay_base: float = 0.0   # 物料延迟基础概率 (eval时)
+    prob_material_delay_max: float = 0.10   # 训练时最大概率
+    material_delay_min: float = 5.0         # 最短延迟 (小时)
+    material_delay_max: float = 40.0        # 最长延迟 (小时)
+
+    # ⑤ 工人疲劳衰减与恢复
+    enable_worker_fatigue: bool = False     # 默认关闭
+    fatigue_threshold_hours: float = 4.0    # 疲劳阈值 (连续工作N小时后效率开始衰减)
+    fatigue_decay_slope: float = 0.05       # 每超阈值1小时效率下降比例
+    fatigue_efficiency_floor: float = 0.60  # 效率下限
+    fatigue_recovery_ratio: float = 0.5     # 空闲恢复折算率 (空闲1h ≈ 恢复0.5h疲劳)
     # ------------------
     # PPO 训练超参数 (PPO Training)
     # ------------------
@@ -59,10 +88,10 @@ class Config:
     k_epochs: int = 2                      # 每次更新循环次数
     eps_clip: float = 0.2                  # PPO Clip阈值
     clip_v_grad_norm: float = 0.05          # 保护 Value Network 梯度的防破甲护盾
-    batch_size: int = 16                    # 严防爆显存
+    batch_size: int = 32                    # 严防爆显存
     r_coef_std: float = 0.5                # 解决坍缩效应
     
-    estimated_cmax_station_slots: float = 1.0 
+    estimated_cmax_station_slots: float = 3.0 
     
     c_policy: float = 0.02                  # Policy Loss 权重
     c_value: float = 2.0                   # Critic 价值损失权重
@@ -70,6 +99,16 @@ class Config:
     r_coef_makespan: float = 1.0           # 宏观目标：Makespan 下班时间推移惩罚
     deadlock_penalty_multiplier: float = 1.5 # 死锁惩罚项 (相对于理想总完工时间的倍数)
     reward_scale: float = 0.02            # 全局奖励缩放乘数
+    
+    use_dense_progress_reward: bool = True  # 是否启用密集进度引导奖励
+    r_coef_progress: float = 2.0            # 密集进度奖励的系数
+    enable_cpm_reward: bool = True          # 是否启用关键路径CPM重塑奖励
+    enable_worker_queue_mask: bool = False   # 是否启用限制工人排队拥堵的动作掩码
+    max_worker_queue_ratio: float = 10.0     # 允许工人最大排队时间比例（排队时间 / 平均任务工时）
+    use_shared_trunk: bool = False           # 是否开启共享 Actor/Critic 图表征网络骨干
+    use_gradient_checkpointing: bool = False  # 是否开启图注意力编码层梯度检查点
+    enable_shadow_mask_verification: bool = True  # 是否开启动作掩码矩阵向量化与旧版循环的双向影子比对校验
+    use_compile: bool = False                # 是否开启图编译加速 (torch.compile, 需 Linux+Triton)
     
     c_entropy: float = 0.0001                
     c_entropy_end: float = 0.00001            

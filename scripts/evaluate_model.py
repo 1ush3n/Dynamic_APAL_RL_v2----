@@ -31,7 +31,7 @@ def main(args):
         return
         
     print(f"数据路径: {data_path}")
-    env = AirLineEnv_Graph(data_path=data_path, seed=args.seed)
+    env = AirLineEnv_Graph(data_path_or_dir=data_path, seed=args.seed)
     print("环境初始化完成.")
     
     # 2. 加载模型

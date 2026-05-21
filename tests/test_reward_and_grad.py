@@ -45,9 +45,9 @@ def check(condition, name):
 def _make_agent(device, total_updates=10):
     model = HBGATPN(cfg.configs).to(device)
     agent = PPOAgent(
-        model=model, lr=cfg.cfg.configs.lr, gamma=cfg.cfg.configs.gamma,
-        k_epochs=cfg.cfg.configs.k_epochs, eps_clip=cfg.cfg.configs.eps_clip,
-        device=device, batch_size=cfg.cfg.configs.batch_size,
+        model=model, lr=cfg.configs.lr, gamma=cfg.configs.gamma,
+        k_epochs=cfg.configs.k_epochs, eps_clip=cfg.configs.eps_clip,
+        device=device, batch_size=cfg.configs.batch_size,
         total_timesteps=total_updates,
     )
     return agent
@@ -56,13 +56,13 @@ def _make_agent(device, total_updates=10):
 def test_reward_calculation():
     print("\n--- test_reward_calculation ---")
     DATA = os.path.join(ROOT_DIR, "data", "290.csv")
-    cfg.cfg.configs.n_w = 40
-    cfg.cfg.configs.n_m = 5
+    cfg.configs.n_w = 40
+    cfg.configs.n_m = 5
 
     env = AirLineEnv_Graph(data_path_or_dir=DATA, seed=42)
     state = env.reset()
 
-    device = torch.device("cpu")
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     agent = _make_agent(device)
 
     rewards = []
@@ -102,13 +102,13 @@ def test_reward_calculation():
 def test_reward_monotonicity():
     print("\n--- test_reward_monotonicity ---")
     DATA = os.path.join(ROOT_DIR, "data", "290.csv")
-    cfg.cfg.configs.n_w = 40
-    cfg.cfg.configs.n_m = 5
+    cfg.configs.n_w = 40
+    cfg.configs.n_m = 5
 
     env = AirLineEnv_Graph(data_path_or_dir=DATA, seed=42)
     state = env.reset()
 
-    device = torch.device("cpu")
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     agent = _make_agent(device)
 
     done = False
@@ -138,13 +138,13 @@ def test_reward_monotonicity():
 def test_model_forward():
     print("\n--- test_model_forward ---")
     DATA = os.path.join(ROOT_DIR, "data", "290.csv")
-    cfg.cfg.configs.n_w = 40
-    cfg.cfg.configs.n_m = 5
+    cfg.configs.n_w = 40
+    cfg.configs.n_m = 5
 
     env = AirLineEnv_Graph(data_path_or_dir=DATA, seed=42)
     state = env.reset()
 
-    device = torch.device("cpu")
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = HBGATPN(cfg.configs).to(device)
     model.eval()
 
@@ -162,13 +162,13 @@ def test_model_forward():
 def test_critic_value():
     print("\n--- test_critic_value ---")
     DATA = os.path.join(ROOT_DIR, "data", "290.csv")
-    cfg.cfg.configs.n_w = 40
-    cfg.cfg.configs.n_m = 5
+    cfg.configs.n_w = 40
+    cfg.configs.n_m = 5
 
     env = AirLineEnv_Graph(data_path_or_dir=DATA, seed=42)
     state = env.reset()
 
-    device = torch.device("cpu")
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = HBGATPN(cfg.configs).to(device)
     model.eval()
 
@@ -184,13 +184,13 @@ def test_critic_value():
 def test_select_action_no_grad():
     print("\n--- test_select_action_no_grad ---")
     DATA = os.path.join(ROOT_DIR, "data", "290.csv")
-    cfg.cfg.configs.n_w = 40
-    cfg.cfg.configs.n_m = 5
+    cfg.configs.n_w = 40
+    cfg.configs.n_m = 5
 
     env = AirLineEnv_Graph(data_path_or_dir=DATA, seed=42)
     state = env.reset()
 
-    device = torch.device("cpu")
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     agent = _make_agent(device)
 
     t_mask, s_mask, w_mask = env.get_masks()
@@ -211,15 +211,15 @@ def test_select_action_no_grad():
 def test_select_action_deterministic_vs_stochastic():
     print("\n--- test_select_action_deterministic_vs_stochastic ---")
     DATA = os.path.join(ROOT_DIR, "data", "290.csv")
-    cfg.cfg.configs.n_w = 40
-    cfg.cfg.configs.n_m = 5
+    cfg.configs.n_w = 40
+    cfg.configs.n_m = 5
     torch.manual_seed(42)
     np.random.seed(42)
 
     env = AirLineEnv_Graph(data_path_or_dir=DATA, seed=42)
     state = env.reset()
 
-    device = torch.device("cpu")
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     agent = _make_agent(device)
 
     t_mask, s_mask, w_mask = env.get_masks()
@@ -247,12 +247,12 @@ def test_select_action_deterministic_vs_stochastic():
 def test_ppo_update_no_nan():
     print("\n--- test_ppo_update_no_nan ---")
     DATA = os.path.join(ROOT_DIR, "data", "290.csv")
-    cfg.cfg.configs.n_w = 40
-    cfg.cfg.configs.n_m = 5
+    cfg.configs.n_w = 40
+    cfg.configs.n_m = 5
 
     env = AirLineEnv_Graph(data_path_or_dir=DATA, seed=42)
 
-    device = torch.device("cpu")
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     agent = _make_agent(device)
 
     memory = Memory()
@@ -298,13 +298,13 @@ def test_ppo_update_no_nan():
 def test_parameters_change_after_update():
     print("\n--- test_parameters_change_after_update ---")
     DATA = os.path.join(ROOT_DIR, "data", "290.csv")
-    cfg.cfg.configs.n_w = 40
-    cfg.cfg.configs.n_m = 5
-    cfg.cfg.configs.use_schedule_free = False
+    cfg.configs.n_w = 40
+    cfg.configs.n_m = 5
+    cfg.configs.use_schedule_free = False
 
     env = AirLineEnv_Graph(data_path_or_dir=DATA, seed=42)
 
-    device = torch.device("cpu")
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     agent = _make_agent(device)
 
     memory = Memory()
@@ -350,13 +350,13 @@ def test_parameters_change_after_update():
 def test_model_encoder_no_nan():
     print("\n--- test_model_encoder_no_nan ---")
     DATA = os.path.join(ROOT_DIR, "data", "290.csv")
-    cfg.cfg.configs.n_w = 40
-    cfg.cfg.configs.n_m = 5
+    cfg.configs.n_w = 40
+    cfg.configs.n_m = 5
 
     env = AirLineEnv_Graph(data_path_or_dir=DATA, seed=42)
     state = env.reset()
 
-    device = torch.device("cpu")
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = HBGATPN(cfg.configs).to(device)
 
     state_d = state.to(device)

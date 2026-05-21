@@ -7,6 +7,10 @@ class EventType(Enum):
     TASK_FINISH = 1
     WORKER_RETURN = 2
     WORKER_LEAVE = 3
+    STATION_BREAKDOWN = 4
+    STATION_RECOVER = 5
+    DURATION_PERTURB = 6
+    MATERIAL_ARRIVE = 7
 
 @dataclass
 class Event:

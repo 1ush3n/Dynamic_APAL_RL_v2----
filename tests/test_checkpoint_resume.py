@@ -67,7 +67,7 @@ def _make_agent_and_env(device, use_ema=False):
 
 def test_checkpoint_save_full():
     print("\n--- test_checkpoint_save_full ---")
-    device = torch.device("cpu")
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     agent, env = _make_agent_and_env(device)
 
     state = env.reset()
@@ -107,7 +107,7 @@ def test_checkpoint_save_full():
 
 def test_checkpoint_load_resume():
     print("\n--- test_checkpoint_load_resume ---")
-    device = torch.device("cpu")
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     agent_a, env = _make_agent_and_env(device)
 
     state = env.reset()
@@ -150,7 +150,7 @@ def test_checkpoint_load_resume():
 
 def test_best_model_save_load():
     print("\n--- test_best_model_save_load ---")
-    device = torch.device("cpu")
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     agent, env = _make_agent_and_env(device)
     state = env.reset()
 
@@ -170,7 +170,7 @@ def test_best_model_save_load():
 
 def test_checkpoint_format_fallback():
     print("\n--- test_checkpoint_format_fallback ---")
-    device = torch.device("cpu")
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     agent, env = _make_agent_and_env(device)
 
     checkpoint = agent.policy.state_dict()
@@ -193,7 +193,7 @@ def test_checkpoint_format_fallback():
 
 def test_ema_checkpoint():
     print("\n--- test_ema_checkpoint ---")
-    device = torch.device("cpu")
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     agent, env = _make_agent_and_env(device, use_ema=True)
     state = env.reset()
 

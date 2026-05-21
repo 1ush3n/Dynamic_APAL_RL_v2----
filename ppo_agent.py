@@ -24,6 +24,11 @@ class PPOAgent:
         
         self.use_schedule_free = getattr(configs, 'use_schedule_free', False)
         
+        # [SF Enhancement] 若未安装 schedulefree 库，强行降级为普通 AdamW 优化模式，防止后续发生 train()/eval() 调用崩溃
+        if self.use_schedule_free and AdamWScheduleFree is None:
+            print("WARNING: ScheduleFree is requested but the 'schedulefree' package is not installed. Falling back to default AdamW.")
+            self.use_schedule_free = False
+        
         # [SF Enhancement] 自动覆盖 EMA 防止控制权冲突与冗余计算
         if self.use_schedule_free:
             configs.use_ema = False
@@ -64,6 +69,7 @@ class PPOAgent:
         
         self.total_timesteps = max(1, total_timesteps)
         self.current_step = 0
+        self.scaler = torch.amp.GradScaler('cuda')
         
         # 自适应评估新旧策略差距 (KL散度) 的方法在 update 尾部变动 LR。
     def select_action(self, obs: HeteroData, mask_task: Optional[torch.Tensor] = None, mask_station_matrix: Optional[torch.Tensor] = None, mask_worker: Optional[torch.Tensor] = None, deterministic: bool = False, temperature: float = 1.0, is_eval: bool = False) -> Tuple[Tuple[int, int, List[int]], float, float, Optional[torch.Tensor]]:
@@ -99,15 +105,16 @@ class PPOAgent:
             active_policy = self.policy
 
         with torch.no_grad():
-            x_dict, global_context = active_policy(obs)
-            
-            # 获取动态适配的 dtype 极小值（防止 FP16 下 -1e9 溢出）
-            mask_value = torch.finfo(x_dict['task'].dtype).min / 2.0
-            
-            # ------------------
-            # 1. 选择工序 (Select Task)
-            # ------------------
-            task_logits = active_policy.task_head(x_dict['task'], global_context, mask=mask_task if not no_mask else None)
+            with torch.amp.autocast(device_type='cuda'):
+                x_dict, global_context = active_policy(obs)
+                
+                # 使用安全的常量 -1e4（防止 FP16 下 -1e9/finfo 极小值在 autocast 期间溢出）
+                mask_value = -1e4
+                
+                # ------------------
+                # 1. 选择工序 (Select Task)
+                # ------------------
+                task_logits = active_policy.task_head(x_dict['task'], global_context, mask=mask_task if not no_mask else None)
             
             # [Robustness] 检查并处理 NaN
             if torch.isnan(task_logits).any():
@@ -130,7 +137,7 @@ class PPOAgent:
                 else:
                     if temperature != 1.0:
                         task_logits = task_logits / max(temperature, 1e-5)
-                    task_dist = Categorical(logits=task_logits)
+                    task_dist = Categorical(logits=task_logits.float())
                     task_action = task_dist.sample()
                     task_logprob = task_dist.log_prob(task_action)
             
@@ -150,8 +157,9 @@ class PPOAgent:
                 # [N, S] -> [1, S]
                 specific_station_mask = mask_station_matrix[t_idx].unsqueeze(0)
             
-            station_embs = x_dict['station'].unsqueeze(0)
-            station_logits = active_policy.station_head(selected_task_emb, station_embs, mask=specific_station_mask if not no_mask else None)
+            with torch.amp.autocast(device_type='cuda'):
+                station_embs = x_dict['station'].unsqueeze(0)
+                station_logits = active_policy.station_head(selected_task_emb, station_embs, mask=specific_station_mask if not no_mask else None)
             
             if torch.isnan(station_logits).any():
                 station_logits = torch.nan_to_num(station_logits, nan=mask_value)
@@ -172,7 +180,7 @@ class PPOAgent:
                 else:
                     if temperature != 1.0:
                         station_logits = station_logits / max(temperature, 1e-5)
-                    station_dist = Categorical(logits=station_logits)
+                    station_dist = Categorical(logits=station_logits.float())
                     station_action = station_dist.sample()
                     station_logprob = station_dist.log_prob(station_action)
                 
@@ -218,7 +226,8 @@ class PPOAgent:
                 if current_worker_mask.all():
                     break
                 
-                worker_logits = active_policy.worker_head.forward_choice(selected_task_emb, worker_embs, mask=current_worker_mask, current_team_emb=current_team_emb)
+                with torch.amp.autocast(device_type='cuda'):
+                    worker_logits = active_policy.worker_head.forward_choice(selected_task_emb, worker_embs, mask=current_worker_mask, current_team_emb=current_team_emb)
                 
                 if torch.isnan(worker_logits).any():
                     worker_logits = torch.nan_to_num(worker_logits, nan=mask_value)
@@ -277,7 +286,8 @@ class PPOAgent:
             action_logprob = task_logprob + station_logprob + total_worker_logprob
             # 物理隔离 Critic 防止其巨大的 Value Error 梯度捣毁底层共享 GAT 拓扑特征
             # 传入完整的 state (batch_data)，由于处于 with torch.no_grad() 下，此处无需 detach，直接前向提取价值。
-            state_value = active_policy.get_value(obs)
+            with torch.amp.autocast(device_type='cuda'):
+                state_value = active_policy.get_value(obs, actor_x_dict_encoded=x_dict)
             
             action_tuple = (t_idx, station_action.item(), team_indices)
             
@@ -293,6 +303,246 @@ class PPOAgent:
                         is_invalid_action = True
             
         return action_tuple, action_logprob.item(), state_value.item(), specific_station_mask, is_invalid_action
+
+    def select_actions_batch(
+        self,
+        obs_list: List[HeteroData],
+        mask_task_list: List[Optional[torch.Tensor]],
+        mask_station_matrix_list: List[Optional[torch.Tensor]],
+        mask_worker_list: List[Optional[torch.Tensor]],
+        deterministic: bool = False,
+        temperature: float = 1.0,
+        is_eval: bool = False
+    ) -> List[Tuple[Tuple[int, int, List[int]], float, float, Optional[torch.Tensor], bool]]:
+        """
+        批量选择动作 (Batch Select Action)。
+        
+        Args:
+            obs_list: 异构图观测数据列表 (List[HeteroData])
+            mask_task_list: 每个环境对应的 [N] Bool Tensor, True=Invalid
+            mask_station_matrix_list: 每个环境对应的 [N, S] Bool Tensor, True=Invalid
+            mask_worker_list: 每个环境对应的 [W] Bool Tensor, True=Invalid (Global)
+            deterministic: 是否确定性选择
+            temperature: 采样温度
+            is_eval: 是否是评估模式
+            
+        Returns:
+            results: List of Tuples containing (action_tuple, action_logprob, state_value, specific_station_mask, is_invalid_action)
+        """
+        no_mask = configs.ablation_no_mask
+        mask_value = -1e4
+        
+        if self.use_schedule_free:
+            if is_eval:
+                self.optimizer.eval()
+            else:
+                self.optimizer.train()
+        
+        # 决定当前激活的大脑 (Eval+EMA 时使用影子网络)
+        if is_eval and getattr(self, 'use_ema', False) and hasattr(self, 'ema_policy'):
+            active_policy = self.ema_policy
+        else:
+            active_policy = self.policy
+
+        batch_size = len(obs_list)
+        results = []
+
+        with torch.no_grad():
+            # 1. 批量打包异构图观测数据并送入 GPU，以 O(1) 复杂度运行 GNN 编码和 Critic 价值网络
+            batch_obs = Batch.from_data_list(obs_list).to(self.device)
+            
+            with torch.amp.autocast(device_type='cuda'):
+                x_dict_batch, global_context_batch = active_policy(batch_obs)
+                state_values_batch = active_policy.get_value(batch_obs, actor_x_dict_encoded=x_dict_batch)
+
+            # 2. 逐个提取各环境的局部子图特征，在主进程执行轻量的 Pointer Head 自回归动作选择
+            for i in range(batch_size):
+                # 依靠 PyG 的 .batch 索引对子图特征进行局部切分
+                task_mask = (batch_obs['task'].batch == i)
+                station_mask = (batch_obs['station'].batch == i)
+                worker_mask = (batch_obs['worker'].batch == i)
+
+                task_embs = x_dict_batch['task'][task_mask]
+                station_embs = x_dict_batch['station'][station_mask]
+                worker_embs = x_dict_batch['worker'][worker_mask]
+                
+                global_context_i = global_context_batch[i].unsqueeze(0)
+                
+                # ------------------
+                # 2.1 选择工序 (Select Task)
+                # ------------------
+                m_task = mask_task_list[i].to(self.device) if mask_task_list[i] is not None else None
+                with torch.amp.autocast(device_type='cuda'):
+                    task_logits = active_policy.task_head(task_embs, global_context_i, mask=m_task if not no_mask else None)
+                
+                if torch.isnan(task_logits).any():
+                    task_logits = torch.nan_to_num(task_logits, nan=mask_value)
+                
+                if deterministic:
+                    if m_task is not None and not no_mask:
+                        task_logits = task_logits.masked_fill(m_task, mask_value)
+                    task_action = torch.argmax(task_logits)
+                    task_logprob = torch.tensor(0.0).to(self.device)
+                else:
+                    if m_task is not None and not no_mask:
+                         task_logits = task_logits.masked_fill(m_task, mask_value)
+                    
+                    if (task_logits <= mask_value * 0.99).all():
+                         print(f"WARNING: All Task Logits -inf in select_actions_batch for env {i}. Force picking 0.")
+                         task_action = torch.tensor(0).to(self.device)
+                         task_logprob = torch.tensor(0.0).to(self.device)
+                    else:
+                        if temperature != 1.0:
+                            task_logits = task_logits / max(temperature, 1e-5)
+                        task_dist = Categorical(logits=task_logits.float())
+                        task_action = task_dist.sample()
+                        task_logprob = task_dist.log_prob(task_action)
+                
+                t_idx = task_action.item()
+                selected_task_emb = task_embs[t_idx].unsqueeze(0) # [1, H]
+                
+                # 获取该任务的工人人数需求
+                raw_demand = obs_list[i]['task'].x[t_idx, -1].item()
+                demand = int(raw_demand)
+                if demand < 1: demand = 1
+                
+                # ------------------
+                # 2.2 选择站位 (Select Station)
+                # ------------------
+                m_station = mask_station_matrix_list[i]
+                specific_station_mask = None
+                if m_station is not None:
+                    specific_station_mask = m_station[t_idx].unsqueeze(0).to(self.device)
+                
+                with torch.amp.autocast(device_type='cuda'):
+                    station_embs_i = station_embs.unsqueeze(0) # [1, S, H]
+                    station_logits = active_policy.station_head(selected_task_emb, station_embs_i, mask=specific_station_mask if not no_mask else None)
+                
+                if torch.isnan(station_logits).any():
+                    station_logits = torch.nan_to_num(station_logits, nan=mask_value)
+                
+                if deterministic:
+                    if specific_station_mask is not None and not no_mask:
+                         station_logits = station_logits.masked_fill(specific_station_mask, mask_value)
+                    station_action = torch.argmax(station_logits)
+                    station_logprob = torch.tensor(0.0).to(self.device)
+                else:
+                    if specific_station_mask is not None and not no_mask:
+                         station_logits = station_logits.masked_fill(specific_station_mask, mask_value)
+                    
+                    if (station_logits <= mask_value * 0.99).all():
+                         print(f"WARNING: All Station Logits -inf in select_actions_batch for env {i}. Force picking 0.")
+                         station_action = torch.tensor(0).to(self.device)
+                         station_logprob = torch.tensor(0.0).to(self.device)
+                    else:
+                        if temperature != 1.0:
+                            station_logits = station_logits / max(temperature, 1e-5)
+                        station_dist = Categorical(logits=station_logits.float())
+                        station_action = station_dist.sample()
+                        station_logprob = station_dist.log_prob(station_action)
+                
+                # ------------------
+                # 2.3 选择工人 (Select Workers) - 自回归
+                # ------------------
+                team_indices = []
+                worker_logprobs = []
+                
+                m_worker = mask_worker_list[i]
+                obs_worker_num_nodes = obs_list[i]['worker'].num_nodes
+                current_worker_mask = m_worker.clone().to(self.device) if m_worker is not None else torch.zeros(obs_worker_num_nodes, dtype=torch.bool).to(self.device)
+                
+                worker_feats = obs_list[i]['worker'].x
+                worker_skills = worker_feats[:, 1:11]
+                
+                task_type_idx = torch.argmax(obs_list[i]['task'].x[t_idx, 5:15]).item() 
+                has_skill = worker_skills[:, task_type_idx] > 0.5
+                skill_mask = ~has_skill 
+                
+                s_act = station_action.item() + 1
+                worker_locks = torch.argmax(worker_feats[:, 13:21], dim=1)
+                lock_mask = (worker_locks != 0) & (worker_locks != s_act)
+                
+                if no_mask:
+                    current_worker_mask = skill_mask.to(self.device)
+                else:
+                    current_worker_mask = current_worker_mask | skill_mask.to(self.device) | lock_mask.to(self.device)
+    
+                worker_embs_i = worker_embs.unsqueeze(0) # [1, W, H]
+                
+                max_iter = demand * 2
+                iter_cnt = 0
+                current_team_emb = None 
+                
+                while len(team_indices) < demand and iter_cnt < max_iter:
+                    iter_cnt += 1
+                    
+                    if current_worker_mask.all():
+                        break
+                    
+                    with torch.amp.autocast(device_type='cuda'):
+                        worker_logits = active_policy.worker_head.forward_choice(selected_task_emb, worker_embs_i, mask=current_worker_mask, current_team_emb=current_team_emb)
+                    
+                    if torch.isnan(worker_logits).any():
+                        worker_logits = torch.nan_to_num(worker_logits, nan=mask_value)
+                    
+                    if deterministic:
+                         if not no_mask: worker_logits = worker_logits.masked_fill(current_worker_mask, mask_value)
+                         if (worker_logits <= mask_value * 0.99).all(): break
+                         
+                         w_action = torch.argmax(worker_logits)
+                         w_lp = torch.tensor(0.0).to(self.device)
+                    else:
+                         if not no_mask: worker_logits = worker_logits.masked_fill(current_worker_mask, mask_value)
+                         if (worker_logits <= mask_value * 0.99).all():
+                             break
+                         
+                         if temperature != 1.0:
+                             worker_logits = worker_logits / max(temperature, 1e-5)
+                             
+                         w_dist = Categorical(logits=worker_logits)
+                         w_action = w_dist.sample()
+                         w_lp = w_dist.log_prob(w_action)
+                    
+                    w_idx = w_action.item()
+                    team_indices.append(w_idx)
+                    worker_logprobs.append(w_lp)
+                    
+                    selected_worker_feats = worker_embs_i[0, team_indices, :]
+                    current_team_emb = selected_worker_feats.mean(dim=0, keepdim=True)
+                    
+                    current_worker_mask = current_worker_mask.clone()
+                    current_worker_mask[w_idx] = True
+                
+                # 若因过度竞争或死锁选不够工人
+                if len(team_indices) < demand:
+                    if is_eval:
+                        # 评估严格模式：直接记录失败状态
+                        results.append((None, 0.0, 0.0, None, True))
+                        continue
+                    raise RuntimeError(
+                        f"FATAL DEADLOCK: Failed to select enough valid workers (needed {demand}, got {len(team_indices)}).\n"
+                        f"Please inspect the mask consistency!"
+                    )
+                
+                total_worker_logprob = sum(worker_logprobs) if worker_logprobs else torch.tensor(0.0).to(self.device)
+                action_logprob = task_logprob + station_logprob + total_worker_logprob
+                state_value = state_values_batch[i].item()
+                action_tuple = (t_idx, station_action.item(), team_indices)
+                
+                # 检查 action 是否为无效动作
+                is_invalid_action = False
+                if m_task is not None and m_task[t_idx].item():
+                    is_invalid_action = True
+                if specific_station_mask is not None and specific_station_mask[0, station_action.item()].item():
+                    is_invalid_action = True
+                if m_worker is not None:
+                    for w_idx in team_indices:
+                        if m_worker[w_idx].item():
+                            is_invalid_action = True
+                
+                results.append((action_tuple, action_logprob.item(), state_value, specific_station_mask, is_invalid_action))
+                
+        return results
 
     def update(self, memory: Any, env: Any = None, current_ep: int = 1) -> Dict[str, float]:
         """
@@ -398,7 +648,9 @@ class PPOAgent:
                 state.y_station_mask = s_mask
                 state.y_worker_mask = w_mask
         
-        loader = DataLoader(rebuilt_states, batch_size=self.batch_size, shuffle=True, num_workers=4, pin_memory=True)
+        import os
+        num_workers = 0 if os.name == 'nt' else 4
+        loader = DataLoader(rebuilt_states, batch_size=self.batch_size, shuffle=True, num_workers=num_workers, pin_memory=True)
         
         # 3. PPO Optimization Loop
         print(f"PPO Update: BatchSize={self.batch_size}, Total Batches={len(loader)}")
@@ -428,189 +680,194 @@ class PPOAgent:
             for step_idx, batch in enumerate(loader):
                 batch = batch.to(self.device)
                 
-                # 当前策略的前向传播
-                x_dict, global_context = self.policy(batch)
-                
-                # 独立骨干评估 state_values
-                state_values = self.policy.get_value(batch).view(-1)
-                
-                # --- Re-evaluate LogProbs ---
-                # A. Task LogProb
-                from torch_geometric.utils import to_dense_batch
-                task_x, p_mask = to_dense_batch(x_dict['task'], batch['task'].batch)
-                
-                # 恢复 Mask
-                if hasattr(batch, 'y_task_mask'):
-                    logical_task_mask, _ = to_dense_batch(batch.y_task_mask, batch['task'].batch)
-                    combined_task_mask = logical_task_mask | (~p_mask)
-                else:
-                    combined_task_mask = ~p_mask
+                with torch.amp.autocast(device_type='cuda'):
+                    # 当前策略的前向传播
+                    x_dict, global_context = self.policy(batch)
                     
-                task_logits = self.policy.task_head(task_x, global_context, mask=combined_task_mask)
-                if torch.isnan(task_logits).any(): task_logits = torch.nan_to_num(task_logits, nan=(torch.finfo(task_logits.dtype).min / 2.0))
-                
-                task_dist = Categorical(logits=task_logits)
-                task_lp = task_dist.log_prob(batch.y_task)
-                task_entropy = task_dist.entropy()
-                
-                # B. Station LogProb
-                batch_indices = torch.arange(batch.y_task.size(0)).to(self.device)
-                sel_task_emb = task_x[batch_indices, batch.y_task] 
-                
-                station_x, s_p_mask = to_dense_batch(x_dict['station'], batch['station'].batch)
-                
-                if hasattr(batch, 'y_station_mask'):
-                    dense_s_mask, _ = to_dense_batch(batch.y_station_mask, batch['task'].batch)
-                    specific_station_mask = dense_s_mask[batch_indices, batch.y_task]
-                    curr_s_mask = specific_station_mask | (~s_p_mask)
-                else:
-                    curr_s_mask = ~s_p_mask
-                
-                station_logits = self.policy.station_head(sel_task_emb, station_x, mask=curr_s_mask)
-                if torch.isnan(station_logits).any(): station_logits = torch.nan_to_num(station_logits, nan=(torch.finfo(station_logits.dtype).min / 2.0))
-                
-                station_dist = Categorical(logits=station_logits)
-                station_lp = station_dist.log_prob(batch.y_station)
-                station_entropy = station_dist.entropy()
-                
-                # C. Worker Team LogProb
-                worker_x, w_p_mask = to_dense_batch(x_dict['worker'], batch['worker'].batch)
-                team_lp = torch.zeros_like(task_lp)
-                team_entropy = torch.zeros_like(task_entropy)
-                
-                if hasattr(batch, 'y_worker_mask'):
-                     d_w_mask, _ = to_dense_batch(batch.y_worker_mask.float(), batch['worker'].batch)
-                     curr_mask = (d_w_mask > 0.5) | (~w_p_mask)
-                else:
-                     curr_mask = (~w_p_mask)
-                
-                # Add Skill Mask based on the selected task
-                task_raw, _ = to_dense_batch(batch['task'].x, batch['task'].batch)
-                sel_task_raw = task_raw[batch_indices, batch.y_task]
-                task_type_idx = torch.argmax(sel_task_raw[:, 5:15], dim=1) # [B]
-                
-                worker_raw, _ = to_dense_batch(batch['worker'].x, batch['worker'].batch)
-                worker_skills = worker_raw[:, :, 1:11] # [B, Max_W, 10]
-                
-                B_size, Max_W_size = worker_skills.shape[0], worker_skills.shape[1]
-                b_indices_expanded = torch.arange(B_size).view(-1, 1).expand(-1, Max_W_size).reshape(-1)
-                w_indices_expanded = torch.arange(Max_W_size).view(1, -1).expand(B_size, -1).reshape(-1)
-                t_indices_expanded = task_type_idx.view(-1, 1).expand(-1, Max_W_size).reshape(-1)
-                
-                has_skill_flat = worker_skills[b_indices_expanded, w_indices_expanded, t_indices_expanded] > 0.5
-                skill_mask = (~has_skill_flat).view(B_size, Max_W_size).to(self.device)
-                
-                s_act = batch.y_station + 1 # [B]
-                worker_locks = torch.argmax(worker_raw[:, :, 13:21], dim=2) # [B, Max_W]
-                s_act_expanded = s_act.view(B_size, 1).expand(B_size, Max_W_size).to(self.device)
-                lock_mask = (worker_locks != 0) & (worker_locks != s_act_expanded)
-                
-                curr_mask = curr_mask | skill_mask | lock_mask.to(self.device)
-                
-                current_team_emb = None # [B, H]
-                team_emb_sum = torch.zeros(B_size, worker_x.size(-1)).to(self.device)
-                team_cnt = torch.zeros(B_size, 1).to(self.device)
-                
-                for k in range(batch.y_team.size(1)):
-                    target = batch.y_team[:, k] 
-                    valid_step = (target != -1)
-                    if not valid_step.any(): continue
+                    # 独立骨干评估 state_values
+                    state_values = self.policy.get_value(batch, actor_x_dict_encoded=x_dict).view(-1)
                     
-                    logits = self.policy.worker_head.forward_choice(sel_task_emb, worker_x, mask=curr_mask, current_team_emb=current_team_emb)
-                    if torch.isnan(logits).any(): logits = torch.nan_to_num(logits, nan=(torch.finfo(logits.dtype).min / 2.0))
+                    # --- Re-evaluate LogProbs ---
+                    # A. Task LogProb
+                    from torch_geometric.utils import to_dense_batch
+                    task_x, p_mask = to_dense_batch(x_dict['task'], batch['task'].batch)
                     
-                    dist = Categorical(logits=logits)
-                    step_lp = dist.log_prob(torch.clamp(target, min=0)) 
-                    team_lp[valid_step] += step_lp[valid_step]
-                    team_entropy[valid_step] += dist.entropy()[valid_step]
+                    # 恢复 Mask
+                    if hasattr(batch, 'y_task_mask'):
+                        logical_task_mask, _ = to_dense_batch(batch.y_task_mask, batch['task'].batch)
+                        combined_task_mask = logical_task_mask | (~p_mask)
+                    else:
+                        combined_task_mask = ~p_mask
+                        
+                    task_logits = self.policy.task_head(task_x, global_context, mask=combined_task_mask)
+                    if torch.isnan(task_logits).any(): task_logits = torch.nan_to_num(task_logits, nan=(torch.finfo(task_logits.dtype).min / 2.0))
                     
-                    # Update current_team_emb
-                    valid_b_indices = torch.nonzero(valid_step).squeeze(-1)
-                    valid_targets = target[valid_step]
+                    task_dist = Categorical(logits=task_logits.float())
+                    task_lp = task_dist.log_prob(batch.y_task)
+                    task_entropy = task_dist.entropy()
                     
-                    selected_feats = worker_x[valid_b_indices, valid_targets]
+                    # B. Station LogProb
+                    batch_indices = torch.arange(batch.y_task.size(0)).to(self.device)
+                    sel_task_emb = task_x[batch_indices, batch.y_task] 
                     
-                    # 使用 clone() 保障 PyTorch 自动求导机制的连续性 (Gradient Preservation)
-                    next_team_emb_sum = team_emb_sum.clone()
-                    next_team_cnt = team_cnt.clone()
+                    station_x, s_p_mask = to_dense_batch(x_dict['station'], batch['station'].batch)
                     
-                    next_team_emb_sum[valid_b_indices] += selected_feats
-                    next_team_cnt[valid_b_indices] += 1
+                    if hasattr(batch, 'y_station_mask'):
+                        dense_s_mask, _ = to_dense_batch(batch.y_station_mask, batch['task'].batch)
+                        specific_station_mask = dense_s_mask[batch_indices, batch.y_task]
+                        curr_s_mask = specific_station_mask | (~s_p_mask)
+                    else:
+                        curr_s_mask = ~s_p_mask
                     
-                    team_emb_sum = next_team_emb_sum
-                    team_cnt = next_team_cnt
+                    station_logits = self.policy.station_head(sel_task_emb, station_x, mask=curr_s_mask)
+                    if torch.isnan(station_logits).any(): station_logits = torch.nan_to_num(station_logits, nan=(torch.finfo(station_logits.dtype).min / 2.0))
                     
-                    current_team_emb = team_emb_sum / torch.clamp(team_cnt, min=1.0)
+                    station_dist = Categorical(logits=station_logits.float())
+                    station_lp = station_dist.log_prob(batch.y_station)
+                    station_entropy = station_dist.entropy()
                     
-                    # Update mask for next worker in team
-                    curr_mask = curr_mask.clone()
-                    curr_mask[valid_b_indices, target[valid_step]] = True
-                            
-                total_lp = task_lp + station_lp + team_lp
-                entropy = task_entropy + station_entropy + team_entropy
+                    # C. Worker Team LogProb
+                    worker_x, w_p_mask = to_dense_batch(x_dict['worker'], batch['worker'].batch)
+                    team_lp = torch.zeros_like(task_lp)
+                    team_entropy = torch.zeros_like(task_entropy)
+                    
+                    if hasattr(batch, 'y_worker_mask') and not getattr(configs, 'ablation_no_mask', False):
+                         d_w_mask, _ = to_dense_batch(batch.y_worker_mask.float(), batch['worker'].batch)
+                         curr_mask = (d_w_mask > 0.5) | (~w_p_mask)
+                    else:
+                         curr_mask = (~w_p_mask)
+                    
+                    # Add Skill Mask based on the selected task
+                    task_raw, _ = to_dense_batch(batch['task'].x, batch['task'].batch)
+                    sel_task_raw = task_raw[batch_indices, batch.y_task]
+                    task_type_idx = torch.argmax(sel_task_raw[:, 5:15], dim=1) # [B]
+                    
+                    worker_raw, _ = to_dense_batch(batch['worker'].x, batch['worker'].batch)
+                    worker_skills = worker_raw[:, :, 1:11] # [B, Max_W, 10]
+                    
+                    B_size, Max_W_size = worker_skills.shape[0], worker_skills.shape[1]
+                    b_indices_expanded = torch.arange(B_size).view(-1, 1).expand(-1, Max_W_size).reshape(-1)
+                    w_indices_expanded = torch.arange(Max_W_size).view(1, -1).expand(B_size, -1).reshape(-1)
+                    t_indices_expanded = task_type_idx.view(-1, 1).expand(-1, Max_W_size).reshape(-1)
+                    
+                    has_skill_flat = worker_skills[b_indices_expanded, w_indices_expanded, t_indices_expanded] > 0.5
+                    skill_mask = (~has_skill_flat).view(B_size, Max_W_size).to(self.device)
+                    
+                    s_act = batch.y_station + 1 # [B]
+                    worker_locks = torch.argmax(worker_raw[:, :, 13:21], dim=2) # [B, Max_W]
+                    s_act_expanded = s_act.view(B_size, 1).expand(B_size, Max_W_size).to(self.device)
+                    lock_mask = (worker_locks != 0) & (worker_locks != s_act_expanded)
+                    
+                    curr_mask = curr_mask | skill_mask | lock_mask.to(self.device)
+                    
+                    current_team_emb = None # [B, H]
+                    team_emb_sum = torch.zeros(B_size, worker_x.size(-1)).to(self.device)
+                    team_cnt = torch.zeros(B_size, 1).to(self.device)
+                    
+                    for k in range(batch.y_team.size(1)):
+                        target = batch.y_team[:, k] 
+                        valid_step = (target != -1)
+                        if not valid_step.any(): continue
+                        
+                        logits = self.policy.worker_head.forward_choice(sel_task_emb, worker_x, mask=curr_mask, current_team_emb=current_team_emb)
+                        if torch.isnan(logits).any(): logits = torch.nan_to_num(logits, nan=(torch.finfo(logits.dtype).min / 2.0))
+                        
+                        dist = Categorical(logits=logits.float())
+                        step_lp = dist.log_prob(torch.clamp(target, min=0)) 
+                        team_lp[valid_step] += step_lp[valid_step]
+                        team_entropy[valid_step] += dist.entropy()[valid_step]
+                        
+                        # Update current_team_emb
+                        valid_b_indices = torch.nonzero(valid_step).squeeze(-1)
+                        valid_targets = target[valid_step]
+                        
+                        selected_feats = worker_x[valid_b_indices, valid_targets]
+                        
+                        # 使用 clone() 保障 PyTorch 自动求导机制的连续性 (Gradient Preservation)
+                        next_team_emb_sum = team_emb_sum.clone()
+                        next_team_cnt = team_cnt.clone()
+                        
+                        next_team_emb_sum[valid_b_indices] += selected_feats
+                        next_team_cnt[valid_b_indices] += 1
+                        
+                        team_emb_sum = next_team_emb_sum
+                        team_cnt = next_team_cnt
+                        
+                        current_team_emb = team_emb_sum / torch.clamp(team_cnt, min=1.0)
+                        
+                        # Update mask for next worker in team
+                        curr_mask = curr_mask.clone()
+                        curr_mask[valid_b_indices, target[valid_step]] = True
+                                
+                    total_lp = task_lp + station_lp + team_lp
+                    entropy = task_entropy + station_entropy + team_entropy
+                    
+                    # LogProb Clipping, 防止后续的 torch.exp 发生指数散度爆炸
+                    total_lp = torch.clamp(total_lp, min=-20.0, max=2.0)
+                    
+                    # --- PPO Loss Calculation ---
+                    with torch.no_grad():
+                        log_ratio = total_lp - batch.y_logprob.view(-1)
+                        approx_kl = ((torch.exp(log_ratio) - 1) - log_ratio).mean()
+                        epoch_kls.append(approx_kl.item())
+    
+                    # 极简 KL 熔断机制 (Meltdown Protection)
+                    loss_scale = 1.0
+                    hard_limit = self.kl_early_stop
+                    
+                    if approx_kl.item() > hard_limit:
+                        kl_exceeded_count += 1
+                        loss_scale = 0.01
+    
+                    ratios = torch.exp(total_lp - batch.y_logprob.view(-1))
+                    
+                    # Use GAE advantages if available, else batch.y_reward - state_values (MC fallback)
+                    b_reward = batch.y_reward.view(-1)
+                    b_adv = batch.y_advantage.view(-1) if hasattr(batch, 'y_advantage') else (b_reward - state_values.detach())
+                    
+                    # Calculate Explained Variance
+                    var_y = torch.var(b_reward)
+                    exp_var = 1.0 - torch.var(b_reward - state_values.detach()) / (var_y + 1e-8)
+                    explained_vars.append(exp_var.item())
+                    
+                    # 动态衰减探索上限
+                    progress = min(1.0, self.current_step / max(1, self.total_timesteps))
+                    curr_eps_clip = self.eps_clip - progress * (self.eps_clip - 0.05)
+                    
+                    surr1 = ratios * b_adv
+                    surr2 = torch.clamp(ratios, 1-curr_eps_clip, 1+curr_eps_clip) * b_adv
+                    
+                    policy_loss = -torch.min(surr1, surr2).mean()
+                    
+                    c_val = configs.c_value
+                    decay_eps = max(1, configs.entropy_decay_episodes)
+                    
+                    ent_progress = min(1.0, current_ep / decay_eps)
+                    
+                    c_ent_base = configs.c_entropy
+                    c_ent_end = configs.c_entropy_end
+                    import math
+                    c_ent = c_ent_end + (c_ent_base - c_ent_end) * math.exp(-3.0 * ent_progress)
+                    
+                    c_pol = configs.c_policy
+                    
+                    value_loss = c_val * F.smooth_l1_loss(state_values, b_reward, beta=5.0)
+                    entropy_loss = -c_ent * entropy.mean()
+                    
+                    loss = c_pol * policy_loss + value_loss + entropy_loss
+                    
+                    # 应用软熔断缩放
+                    loss = loss * loss_scale
+                    
+                    # Backprop
+                    loss = loss / self.accumulation_steps # 归一化 Gradient
                 
-                # LogProb Clipping, 防止后续的 torch.exp 发生指数散度爆炸
-                total_lp = torch.clamp(total_lp, min=-20.0, max=2.0)
-                
-                # --- PPO Loss Calculation ---
-                with torch.no_grad():
-                    log_ratio = total_lp - batch.y_logprob.view(-1)
-                    approx_kl = ((torch.exp(log_ratio) - 1) - log_ratio).mean()
-                    epoch_kls.append(approx_kl.item())
-
-                # 极简 KL 熔断机制 (Meltdown Protection)
-                loss_scale = 1.0
-                hard_limit = self.kl_early_stop
-                
-                if approx_kl.item() > hard_limit:
-                    kl_exceeded_count += 1
-                    loss_scale = 0.01
-
-                ratios = torch.exp(total_lp - batch.y_logprob.view(-1))
-                
-                # Use GAE advantages if available, else batch.y_reward - state_values (MC fallback)
-                b_reward = batch.y_reward.view(-1)
-                b_adv = batch.y_advantage.view(-1) if hasattr(batch, 'y_advantage') else (b_reward - state_values.detach())
-                
-                # Calculate Explained Variance
-                var_y = torch.var(b_reward)
-                exp_var = 1.0 - torch.var(b_reward - state_values.detach()) / (var_y + 1e-8)
-                explained_vars.append(exp_var.item())
-                
-                # 动态衰减探索上限
-                progress = min(1.0, self.current_step / max(1, self.total_timesteps))
-                curr_eps_clip = self.eps_clip - progress * (self.eps_clip - 0.05)
-                
-                surr1 = ratios * b_adv
-                surr2 = torch.clamp(ratios, 1-curr_eps_clip, 1+curr_eps_clip) * b_adv
-                
-                policy_loss = -torch.min(surr1, surr2).mean()
-                
-                c_val = configs.c_value
-                decay_eps = max(1, configs.entropy_decay_episodes)
-                
-                ent_progress = min(1.0, current_ep / decay_eps)
-                
-                c_ent_base = configs.c_entropy
-                c_ent_end = configs.c_entropy_end
-                import math
-                c_ent = c_ent_end + (c_ent_base - c_ent_end) * math.exp(-3.0 * ent_progress)
-                
-                c_pol = configs.c_policy
-                
-                value_loss = c_val * F.smooth_l1_loss(state_values, b_reward, beta=5.0)
-                entropy_loss = -c_ent * entropy.mean()
-                
-                loss = c_pol * policy_loss + value_loss + entropy_loss
-                
-                # 应用软熔断缩放
-                loss = loss * loss_scale
-                
-                # Backprop
-                loss = loss / self.accumulation_steps # 归一化 Gradient
-                loss.backward()
+                # Scaled Backprop
+                self.scaler.scale(loss).backward()
                 
                 if ((step_idx + 1) % self.accumulation_steps == 0) or (step_idx + 1 == len(loader)):
+                    self.scaler.unscale_(self.optimizer)
+                    
                     # 独立参数梯度裁剪
                     actor_params = [p for n, p in self.policy.named_parameters() if 'critic' not in n and 'attn' not in n]
                     critic_params = [p for n, p in self.policy.named_parameters() if 'critic' in n or 'attn' in n]
@@ -619,7 +876,8 @@ class PPOAgent:
                     # 给 Critic 挂装远比 Actor 更薄弱的装甲，防止局部脉冲带崩全盘
                     torch.nn.utils.clip_grad_norm_(critic_params, max_norm=configs.clip_v_grad_norm)
                     
-                    self.optimizer.step()
+                    self.scaler.step(self.optimizer)
+                    self.scaler.update()
                     self.optimizer.zero_grad()
                     
                     update_counts += 1

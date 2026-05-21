@@ -28,7 +28,7 @@ import pandas as pd
 from baselines.heuristic.baseline_ga import GeneticAlgorithmScheduler
 from utils.visualization import plot_gantt
 import random
-from utils.vector_env import VectorEnv
+from utils.vector_env import VectorEnv, EnvCreator
 
 # 设置全局随机种子
 def set_seed(seed=42):
@@ -73,111 +73,188 @@ class Memory:
 # ---------------------------------------------------------------------------
 # 评估函数
 # ---------------------------------------------------------------------------
-def evaluate_model(env, agent, num_runs=1, temperature=None):
+def evaluate_model(env, agent, num_runs=1, temperature=None, writer=None, current_ep=0):
     """
     使用包含温度平滑的定制定向策略评估当前模型性能。
-    因当前评估环境与种子已完全固定（Deterministic），单次执行即可获得稳定基线。
-    
-    Returns:
-        makespan (float): 多次运行均值最大完工时间 
-        balance_std (float): 多次运行均值站位负载的标准差
-        total_reward (float): 多次运行均值有效奖励总和
+    在多情景（Standard、工时加噪、工人缺损、动态故障）固定扰动下进行评估，
+    保证不同Episode评估考卷的100%一致性，并往 TensorBoard 写入详细分流数据。
     """
     if temperature is None:
         temperature = getattr(configs, 'eval_temperature', 0.0)
         
     # 评估期间必须关闭 Dropout 等机制
     agent.policy.eval()
-        
-    makespans = []
-    balances = []
-    rewards = []
-    schedules = []
-    durations = []
-    worker_utils = []
-    station_utils = []
     
-    for _ in range(num_runs):
-        # 验证场景绝对不可以使用任何数据扰乱！保证评估基线的绝对公平。
-        state = env.reset(randomize_duration=False)
-        done = False
-        total_reward = 0
-        device = agent.device
-        
-        start_time = time.time()
-        while not done:
-            task_mask, station_mask, worker_mask = env.get_masks()
-            if task_mask.all():
-                if env.try_wait_for_resources():
-                     continue
-                print(f"[Eval] FATAL DEADLOCK detected! Network topology restricts all remaining tasks and no future events.")
-                done = True
-                break
-                
-            # 引入验证温度的动作选择
-            action_ret = agent.select_action(
-                state.to(device), 
-                mask_task=task_mask.to(device), 
-                mask_station_matrix=station_mask.to(device),
-                mask_worker=worker_mask.to(device),
-                deterministic=(temperature == 0.0),
-                temperature=temperature,
-                is_eval=True
-            )
-            
-            if action_ret[0] is None:
-                print(f"[Eval] Agent failed to form a valid team (Worker Deadlock). Returning max penalty.")
-                task_mask = torch.ones_like(task_mask) # 强制触发下方的 deadlock 终局结算
-                break
-                
-            action, _, _, _, is_invalid = action_ret
-            
-            if getattr(configs, 'ablation_no_mask', False) and is_invalid:
-                task_mask = torch.ones_like(task_mask) 
-                break
-            
-            state, reward, done, _ = env.step(action)
-            total_reward += reward
-            
-        end_time = time.time()
-        
-        if len(env.assigned_tasks) != env.num_tasks:
-            # 强化评估时的死锁反馈，改用基于理想周期的界限，防止图表失真
-            makespans.append(env.ideal_makespan * 3.0) 
-            balances.append(env.ideal_station_load * 3.0)
-            # 评估时的奖励衰减也与配置挂钩，设为 4 倍死锁惩罚以示严厉
-            dynamic_penalty = configs.deadlock_penalty_multiplier * (env.ideal_makespan / env.mean_task_time)
-            rewards.append(total_reward - (dynamic_penalty * configs.r_coef_makespan * configs.reward_scale * 4))
-            schedules.append([])
-            durations.append(end_time - start_time)
-            worker_utils.append(0.0)
-            station_utils.append(0.0)
+    # 备份当前 configs 状态，以防评估过程污染训练中的全局超参
+    backup_dynamic_events = getattr(configs, 'enable_dynamic_events', False)
+    backup_station_breakdown = getattr(configs, 'enable_station_breakdown', False)
+    backup_material_delay = getattr(configs, 'enable_material_delay', False)
+    
+    scenarios = [
+        # Scenario 0: Standard (纯净无扰动)
+        {
+            'name': '0_Standard',
+            'rand_dur': False,
+            'rand_w': False,
+            'dyn_ev': False,
+            'seed': 20260
+        },
+        # Scenario 1: Duration Noise (工时固定加噪)
+        {
+            'name': '1_DurationNoise',
+            'rand_dur': True,
+            'rand_w': False,
+            'dyn_ev': False,
+            'seed': 20261
+        },
+        # Scenario 2: Worker Perturbation (工人固定缺损)
+        {
+            'name': '2_WorkerNoise',
+            'rand_dur': False,
+            'rand_w': True,
+            'dyn_ev': False,
+            'seed': 20262
+        },
+        # Scenario 3: Dynamic Events (固定事件扰动)
+        {
+            'name': '3_DynamicEvents',
+            'rand_dur': False,
+            'rand_w': False,
+            'dyn_ev': True,
+            'seed': 20263
+        }
+    ]
+    
+    scenario_results = []
+    
+    # 依次执行各情景推演
+    for sc in scenarios:
+        # 配置环境事件参数
+        if sc['dyn_ev']:
+            setattr(configs, 'enable_dynamic_events', True)
+            setattr(configs, 'enable_station_breakdown', True)
+            setattr(configs, 'enable_material_delay', True)
         else:
-            final_makespan = np.max(env.station_wall_clock)
-            makespans.append(final_makespan) # [CRITICAL] True physical completion time!
-            balances.append(np.std(env.station_loads))     # [Maintain] Use workloads for labor distribution stats
-            rewards.append(total_reward)
-            schedules.append(env.assigned_tasks)
-            durations.append(end_time - start_time)
+            setattr(configs, 'enable_dynamic_events', False)
+            setattr(configs, 'enable_station_breakdown', False)
+            setattr(configs, 'enable_material_delay', False)
             
-            # [新增] 计算工业核心指标 (利用率)
-            worker_busy_time = 0.0
-            station_busy_time = np.zeros(env.num_stations)
-            for (tid, sid, team, start, end) in env.assigned_tasks:
-                dur = end - start
-                worker_busy_time += dur * len(team)
-                if sid >= 0:
-                    station_busy_time[sid] += dur
-            
-            w_util = worker_busy_time / (env.num_workers * final_makespan) if final_makespan > 0 else 0.0
-            max_slots = getattr(configs, 'max_slots_per_station', 3)
-            s_util = np.sum(station_busy_time) / (env.num_stations * max_slots * final_makespan) if final_makespan > 0 else 0.0
-            
-            worker_utils.append(w_util)
-            station_utils.append(s_util)
+        sc_makespans = []
+        sc_balances = []
+        sc_rewards = []
+        sc_schedules = []
+        sc_durations = []
+        sc_worker_utils = []
+        sc_station_utils = []
         
-    best_idx = np.argmin(makespans)
-    return np.mean(makespans), np.mean(balances), np.mean(rewards), schedules[best_idx], np.mean(durations), np.mean(worker_utils), np.mean(station_utils)
+        for _ in range(num_runs):
+            state = env.reset(randomize_duration=sc['rand_dur'], randomize_workers=sc['rand_w'], seed=sc['seed'])
+            done = False
+            total_reward = 0
+            device = agent.device
+            
+            start_time = time.time()
+            while not done:
+                task_mask, station_mask, worker_mask = env.get_masks()
+                if task_mask.all():
+                    if env.try_wait_for_resources():
+                         continue
+                    done = True
+                    break
+                    
+                action_ret = agent.select_action(
+                    state.to(device), 
+                    mask_task=task_mask.to(device), 
+                    mask_station_matrix=station_mask.to(device),
+                    mask_worker=worker_mask.to(device),
+                    deterministic=(temperature == 0.0),
+                    temperature=temperature,
+                    is_eval=True
+                )
+                
+                if action_ret[0] is None:
+                    task_mask = torch.ones_like(task_mask) 
+                    break
+                    
+                action, _, _, _, is_invalid = action_ret
+                
+                if getattr(configs, 'ablation_no_mask', False) and is_invalid:
+                    task_mask = torch.ones_like(task_mask) 
+                    break
+                
+                state, reward, done, _ = env.step(action)
+                total_reward += reward
+                
+            end_time = time.time()
+            
+            if len(env.assigned_tasks) != env.num_tasks:
+                sc_makespans.append(env.ideal_makespan * 3.0) 
+                sc_balances.append(env.ideal_station_load * 3.0)
+                dynamic_penalty = configs.deadlock_penalty_multiplier * (env.ideal_makespan / env.mean_task_time)
+                sc_rewards.append(total_reward - (dynamic_penalty * configs.r_coef_makespan * configs.reward_scale * 4))
+                sc_schedules.append([])
+                sc_durations.append(end_time - start_time)
+                sc_worker_utils.append(0.0)
+                sc_station_utils.append(0.0)
+            else:
+                final_makespan = np.max(env.station_wall_clock)
+                sc_makespans.append(final_makespan) 
+                sc_balances.append(np.std(env.station_loads))     
+                sc_rewards.append(total_reward)
+                sc_schedules.append(env.assigned_tasks)
+                sc_durations.append(end_time - start_time)
+                
+                worker_busy_time = 0.0
+                station_busy_time = np.zeros(env.num_stations)
+                for (tid, sid, team, start, end) in env.assigned_tasks:
+                    dur = end - start
+                    worker_busy_time += dur * len(team)
+                    if sid >= 0:
+                        station_busy_time[sid] += dur
+                
+                w_util = worker_busy_time / (env.num_workers * final_makespan) if final_makespan > 0 else 0.0
+                max_slots = getattr(configs, 'max_slots_per_station', 3)
+                s_util = np.sum(station_busy_time) / (env.num_stations * max_slots * final_makespan) if final_makespan > 0 else 0.0
+                
+                sc_worker_utils.append(w_util)
+                sc_station_utils.append(s_util)
+                
+        best_idx = np.argmin(sc_makespans)
+        sc_res = {
+            'name': sc['name'],
+            'makespan': float(np.mean(sc_makespans)),
+            'balance': float(np.mean(sc_balances)),
+            'reward': float(np.mean(sc_rewards)),
+            'schedule': sc_schedules[best_idx],
+            'duration': float(np.mean(sc_durations)),
+            'w_util': float(np.mean(sc_worker_utils)),
+            's_util': float(np.mean(sc_station_utils))
+        }
+        scenario_results.append(sc_res)
+        
+        if writer is not None:
+            writer.add_scalar(f'Eval_Scenario/{sc["name"]}_Makespan', sc_res['makespan'], current_ep)
+            writer.add_scalar(f'Eval_Scenario/{sc["name"]}_Reward', sc_res['reward'], current_ep)
+            writer.add_scalar(f'Eval_Scenario/{sc["name"]}_WorkerUtil', sc_res['w_util'], current_ep)
+            writer.add_scalar(f'Eval_Scenario/{sc["name"]}_StationUtil', sc_res['s_util'], current_ep)
+            
+    # 还原 configs 全局设置
+    setattr(configs, 'enable_dynamic_events', backup_dynamic_events)
+    setattr(configs, 'enable_station_breakdown', backup_station_breakdown)
+    setattr(configs, 'enable_material_delay', backup_material_delay)
+    
+    # 汇总均值作为主接口的评估反馈 (保证解包结构与旧接口 100% 对齐)
+    avg_makespan = float(np.mean([r['makespan'] for r in scenario_results]))
+    avg_balance = float(np.mean([r['balance'] for r in scenario_results]))
+    avg_reward = float(np.mean([r['reward'] for r in scenario_results]))
+    avg_duration = float(np.mean([r['duration'] for r in scenario_results]))
+    avg_w_util = float(np.mean([r['w_util'] for r in scenario_results]))
+    avg_s_util = float(np.mean([r['s_util'] for r in scenario_results]))
+    
+    # 最佳排程图纸返回 Standard (0_Standard) 下的结果，以方便正常绘制与检查
+    best_sch = scenario_results[0]['schedule']
+    
+    return avg_makespan, avg_balance, avg_reward, best_sch, avg_duration, avg_w_util, avg_s_util
 
 # ---------------------------------------------------------------------------
 # 训练主循环
@@ -206,8 +283,8 @@ def train(args):
         
         num_envs = getattr(configs, 'num_envs', 4) # DPPO 并行数量
         print(f"初始化 DPPO 向量化环境，并行数量: {num_envs}")
-        def make_env(i):
-            return AirLineEnv_Graph(data_path_or_dir=train_dir, seed=42 + i)
+        from utils.vector_env import EnvCreator
+        make_env = EnvCreator(train_dir, seed_offset=42)
         vec_env = VectorEnv(make_env, num_envs=num_envs)
         env = vec_env.envs[0] # 保留一个env引用用于 fallback 和 属性查询
         
@@ -221,6 +298,20 @@ def train(args):
         print(f"使用设备: {device}")
         
         model = HBGATPN(configs).to(device)
+        
+        # [GNN Compile Optimization] 若配置开启，利用 PyTorch 2.0 融合 GAT 算子
+        if getattr(configs, 'use_compile', False):
+            try:
+                import platform
+                if platform.system() == 'Windows':
+                    print("ℹ️ Windows 环境检测：跳过 torch.compile（需 Linux + Triton）。")
+                    print("   图编译将在 Linux 服务器上自动开启。")
+                else:
+                    model = torch.compile(model, dynamic=True)
+                    print("🚀 成功激活 torch.compile 图算子融合！")
+            except Exception as e:
+                print(f"⚠️ 图编译失败，回退至原生未编译模式。Err: {e}")
+                
         print("模型已加载至设备.")
         
         # Init Agent
@@ -348,20 +439,27 @@ def train(args):
                 if not active_indices:
                     break
                 
-                # Sequential Inference for Active Envs
+                # Batch Inference for Active Envs
                 actions = [None] * num_envs
                 
-                for i in active_indices:
+                active_obs = [states[i] for i in active_indices]
+                active_mask_task = [masks_list[i][0] for i in active_indices]
+                active_mask_station = [masks_list[i][1] for i in active_indices]
+                active_mask_worker = [masks_list[i][2] for i in active_indices]
+                
+                batch_results = agent.select_actions_batch(
+                    obs_list=active_obs,
+                    mask_task_list=active_mask_task,
+                    mask_station_matrix_list=active_mask_station,
+                    mask_worker_list=active_mask_worker,
+                    deterministic=False,
+                    temperature=current_temp,
+                    is_eval=False
+                )
+                
+                for idx, i in enumerate(active_indices):
+                    action, logprob, val, specific_station_mask, is_invalid = batch_results[idx]
                     t_mask, s_mask, w_mask = masks_list[i]
-                    
-                    action, logprob, val, _, is_invalid = agent.select_action(
-                        states[i].to(device), 
-                        mask_task=t_mask.to(device), 
-                        mask_station_matrix=s_mask.to(device),
-                        mask_worker=w_mask.to(device),
-                        deterministic=False,
-                        temperature=current_temp
-                    )
                     
                     if configs.ablation_no_mask and is_invalid:
                          dynamic_penalty = configs.deadlock_penalty_multiplier * (vec_env.envs[i].ideal_makespan / vec_env.envs[i].mean_task_time)
@@ -370,11 +468,13 @@ def train(args):
                          
                          env_memories[i].states.append(vec_env.envs[i].get_state_snapshot()) 
                          env_memories[i].actions.append(action)
-                         env_memories[i].logprobs.append(torch.tensor(logprob).to(device) if not isinstance(logprob, torch.Tensor) else logprob)
+                         lp_tensor = torch.tensor(logprob).to(device) if not isinstance(logprob, torch.Tensor) else logprob
+                         env_memories[i].logprobs.append(lp_tensor)
                          env_memories[i].rewards.append(reward)
                          env_memories[i].is_terminals.append(True)
                          env_memories[i].masks.append((t_mask, s_mask, w_mask))
-                         env_memories[i].values.append(torch.tensor(val).to(device) if not isinstance(val, torch.Tensor) else val)
+                         val_tensor = torch.tensor(val).to(device) if not isinstance(val, torch.Tensor) else val
+                         env_memories[i].values.append(val_tensor)
                          ep_rewards[i] += reward
                          actions[i] = None
                     else:
@@ -382,10 +482,11 @@ def train(args):
                          
                          env_memories[i].states.append(vec_env.envs[i].get_state_snapshot()) 
                          env_memories[i].actions.append(action)
-                         env_memories[i].logprobs.append(logprob)
+                         lp_tensor = torch.tensor(logprob).to(device) if not isinstance(logprob, torch.Tensor) else logprob
+                         env_memories[i].logprobs.append(lp_tensor)
                          env_memories[i].masks.append((t_mask, s_mask, w_mask))
-                         env_memories[i].values.append(val)
-                         # rewards and dones will be appended after step
+                         val_tensor = torch.tensor(val).to(device) if not isinstance(val, torch.Tensor) else val
+                         env_memories[i].values.append(val_tensor)
                 
                 # Parallel Step
                 next_states, step_rewards, step_dones, infos = vec_env.step_all(actions)
@@ -464,7 +565,7 @@ def train(args):
             # 定期评估与保存
               # [Validation Strategy]
             if ep % configs.eval_freq == 0:
-                makespan, balance, eval_reward, best_sch, eval_duration, w_util, s_util = evaluate_model(eval_env, agent, num_runs=1, temperature=configs.eval_temperature)
+                makespan, balance, eval_reward, best_sch, eval_duration, w_util, s_util = evaluate_model(eval_env, agent, num_runs=1, temperature=configs.eval_temperature, writer=writer, current_ep=ep)
                 
                 reporter.add_record(ep, makespan, balance, w_util, s_util, best_sch, eval_reward)
                 
@@ -553,12 +654,12 @@ def train(args):
         # 配置 PPO 最终推演
         print("\n>>> [1/2] 开始执行 PPO Agent 的终局推演...")
         # 重新实例环境，避免脏数据
-        eval_env = AirLineEnv_Graph(data_path=data_path, seed=2026)
-        ppo_makespan, ppo_balance, _, ppo_assigned, ppo_duration = evaluate_model(eval_env, agent, num_runs=1, temperature=configs.eval_temperature)
+        eval_env = AirLineEnv_Graph(data_path_or_dir=data_path, seed=2026)
+        ppo_makespan, ppo_balance, _, ppo_assigned, ppo_duration, *rest = evaluate_model(eval_env, agent, num_runs=1, temperature=configs.eval_temperature)
         
         # 配置 GA 基准对抗
         print("\n>>> [2/2] 开始执行 Genetic Algorithm (GA) 基线推演...")
-        ga_env = AirLineEnv_Graph(data_path=data_path, seed=2026)
+        ga_env = AirLineEnv_Graph(data_path_or_dir=data_path, seed=2026)
         ga_scheduler = GeneticAlgorithmScheduler(ga_env, pop_size=30, max_gen=20)
         ga_start = time.time()
         ga_makespan, ga_balance, ga_assigned = ga_scheduler.run()
@@ -608,6 +709,13 @@ def train(args):
         traceback.print_exc()
 
 if __name__ == "__main__":
+    import multiprocessing as mp
+    mp.freeze_support()
+    try:
+        mp.set_start_method('spawn', force=True)
+    except RuntimeError:
+        pass
+        
     from args_parser import get_base_parser
     parser = get_base_parser()
     args = parser.parse_args()

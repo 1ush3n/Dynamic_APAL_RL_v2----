@@ -1,6 +1,7 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 from torch_geometric.data import HeteroData
 from torch_geometric.nn import HeteroConv, GATv2Conv, Linear, global_mean_pool, global_max_pool
 
@@ -97,8 +98,19 @@ class HeteroGATEncoder(nn.Module):
             }))
             
     def forward(self, x_dict, edge_index_dict):
+        from configs import configs
+        use_ckpt = getattr(configs, 'use_gradient_checkpointing', False)
+        
         for i, conv in enumerate(self.layers):
-            x_dict_out = conv(x_dict, edge_index_dict)
+            def run_layer(x_in, edge_idx_in):
+                return conv(x_in, edge_idx_in)
+                
+            any_requires_grad = any(v.requires_grad for v in x_dict.values() if isinstance(v, torch.Tensor))
+            if use_ckpt and any_requires_grad:
+                x_dict_out = checkpoint(run_layer, x_dict, edge_index_dict, use_reentrant=False)
+            else:
+                x_dict_out = conv(x_dict, edge_index_dict)
+                
             norm_dict = self.norms[i]
             
             # HeteroConv 只返回作为 Edge 终点的节点更新。
@@ -173,8 +185,8 @@ class TaskPointer(nn.Module):
         
         if mask is not None:
              if mask.dim() == 1: mask = mask.unsqueeze(0)
-             # 将无效动作的 Logit 设为负无穷
-             scores = scores.masked_fill(mask, -1e9)
+             # 将无效动作的 Logit 设为负无穷 (使用 -1e4 防止 FP16 下 -1e9 溢出)
+             scores = scores.masked_fill(mask, -1e4)
             
         return scores 
 
@@ -212,7 +224,8 @@ class StationSelector(nn.Module):
             scores = self.attn(features).squeeze(-1) # [B, S]
         
         if mask is not None:
-            scores = scores.masked_fill(mask, -1e9)
+            # 使用 -1e4 防止 FP16 下 -1e9 溢出
+            scores = scores.masked_fill(mask, -1e4)
             
         return scores
 
@@ -269,7 +282,8 @@ class WorkerPointer(nn.Module):
             scores = self.attn(features).squeeze(-1) 
         
         if mask is not None:
-            scores = scores.masked_fill(mask, -1e9)
+            # 使用 -1e4 防止 FP16 下 -1e9 溢出
+            scores = scores.masked_fill(mask, -1e4)
         return scores
 
     def forward_stop(self, task_emb, current_team_emb):
@@ -297,8 +311,13 @@ class HBGATPN(nn.Module):
         
         # 3. 价值网络 (Critic) 
         # 独立骨干网络维度
-        self.critic_embedder = FeatureEmbedder(config)
-        self.critic_encoder = HeteroGATEncoder(config)
+        from configs import configs
+        if not getattr(configs, 'use_shared_trunk', False):
+            self.critic_embedder = FeatureEmbedder(config)
+            self.critic_encoder = HeteroGATEncoder(config)
+        else:
+            self.critic_embedder = None
+            self.critic_encoder = None
         
         from configs import configs
         # Attention Pooling Optimization (加装防暴击稳压器)
@@ -412,19 +431,28 @@ class HBGATPN(nn.Module):
              
         return x_dict_encoded, global_context
 
-    def get_value(self, batch_data):
+    def get_value(self, batch_data, actor_x_dict_encoded=None):
         """
-        Dual-Stream Critic
-        Critic 拥有自己完整的前向传播，与 Actor 的表征完全解耦
+        Dual-Stream / Shared-Trunk Critic
+        Critic 支持与 Actor 的骨干共享
         """
-        # 1. 独立编码
-        c_x_dict = self.critic_embedder(batch_data.x_dict)
-        
         from configs import configs
-        if getattr(configs, 'ablation_no_gat', False):
-            c_x_dict_encoded = c_x_dict
+        if getattr(configs, 'use_shared_trunk', False):
+            if actor_x_dict_encoded is None:
+                x_dict = self.embedder(batch_data.x_dict)
+                if getattr(configs, 'ablation_no_gat', False):
+                    actor_x_dict_encoded = x_dict
+                else:
+                    actor_x_dict_encoded = self.encoder(x_dict, batch_data.edge_index_dict)
+            c_x_dict_encoded = actor_x_dict_encoded
         else:
-            c_x_dict_encoded = self.critic_encoder(c_x_dict, batch_data.edge_index_dict)
+            # 1. 独立编码
+            c_x_dict = self.critic_embedder(batch_data.x_dict)
+            
+            if getattr(configs, 'ablation_no_gat', False):
+                c_x_dict_encoded = c_x_dict
+            else:
+                c_x_dict_encoded = self.critic_encoder(c_x_dict, batch_data.edge_index_dict)
             
         # 2. 独立池化 (Attention or Mean+Max)
         c_global_context = self._compute_global_context(c_x_dict_encoded, batch_data)

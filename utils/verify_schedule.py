@@ -32,7 +32,7 @@ class bcolors:
 def verify_schedule(data_path, schedule_path):
     print(f"正在加载环境数据: {data_path} ...")
     # 初始化环境仅为了提取 Ground Truth 物理信息，杜绝污染
-    env = AirLineEnv_Graph(data_path=data_path, seed=2026)
+    env = AirLineEnv_Graph(data_path_or_dir=data_path, seed=2026)
     
     print(f"正在加载排程结果: {schedule_path} ...")
     try:
