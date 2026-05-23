@@ -753,6 +753,11 @@ class PPOAgent:
                         batch.y_worker_mask = torch.cat([m[2] for m in b_masks], dim=0).to(self.device)
                 else:
                     batch = item.to(self.device)
+                    # 领域随机化后 HeteroData 的 worker 数可能不同，
+                    # PyG DataLoader 产出裸 HeteroData 时缺少 .batch 属性，
+                    # 此时强制包装为 Batch 以确保 to_dense_batch 可用
+                    if not hasattr(batch['task'], 'batch'):
+                        batch = Batch.from_data_list([batch]).to(self.device)
                 
                 with torch.amp.autocast(device_type='cuda'):
                     # 当前策略的前向传播
