@@ -318,49 +318,26 @@ class AirLineEnv_Graph(gym.Env):
             max_w = configs.n_w
             self.num_workers = self.np_random.randint(min_w, max_w + 1)
             
-            # [P1] 按工序技能需求分布强制执行工人技能覆盖保障
-            # Phase 1: 统计每种技能的 max_demand 和需求权重
+            # [P1] 按工序技能需求强制执行工人覆盖保障
+            # 原则: demand 绝不能改，必须通过采样保证人数 ≥ max_demand
+            
+            # Step 1: 统计每种技能在所有工序中的最大需求人数
             skill_max_demand = {}
-            skill_total_demand = {}
             for t in range(self.num_tasks):
                 t_skill = int(self.task_static_feat[t, 1].item())
                 t_demand = int(self.task_static_feat[t, 2].item())
                 skill_max_demand[t_skill] = max(skill_max_demand.get(t_skill, 0), t_demand)
-                skill_total_demand[t_skill] = skill_total_demand.get(t_skill, 0) + t_demand
             
-            total_demand = sum(skill_total_demand.values())
-            skill_ids = list(skill_max_demand.keys())
-            
-            # Phase 2: 先给每种技能预留 max_demand 个名额（刚性保障）
-            num_reserved = sum(skill_max_demand.values())
-            # 预留名额不能超过工人总数，超出时等比压缩
-            if num_reserved > self.num_workers:
-                scale = self.num_workers / max(1, num_reserved)
-                for s in skill_ids:
-                    skill_max_demand[s] = max(1, int(skill_max_demand[s] * scale))
-                num_reserved = sum(skill_max_demand.values())
-            
-            # Phase 3: 剩余名额按需求权重比例追加分配
-            remaining_budget = self.num_workers - num_reserved
-            skill_extra = {}
-            for s in skill_ids:
-                weight = skill_total_demand.get(s, 0) / max(1, total_demand)
-                extra = int(remaining_budget * weight) if remaining_budget > 0 else 0
-                skill_extra[s] = extra
-            
-            # Phase 4: 每种技能选取 allocated = max_demand + extra 个有该技能的工人
+            # Step 2: 对每种技能，强制抽取至少 max_demand 个该技能的工人
             selected = set()
-            for s in skill_ids:
-                allocated = skill_max_demand.get(s, 0) + skill_extra.get(s, 0)
+            for skill_id, need_count in skill_max_demand.items():
                 capable = [w for w in range(self.n_w_max) 
-                          if self.full_worker_skill_matrix[w, s] == 1 and w not in selected]
-                if allocated > len(capable):
-                    allocated = len(capable)
-                if allocated > 0 and len(capable) > 0:
-                    chosen = self.np_random.choice(capable, allocated, replace=False)
-                    selected.update(chosen)
+                          if self.full_worker_skill_matrix[w, skill_id] == 1 and w not in selected]
+                take = min(need_count, len(capable))
+                if take > 0 and len(capable) > 0:
+                    selected.update(self.np_random.choice(capable, take, replace=False))
             
-            # Phase 5: 随机填充剩余名额
+            # Step 3: 随机填充剩余名额至 num_workers
             if len(selected) < self.num_workers:
                 remaining = [w for w in range(self.n_w_max) if w not in selected]
                 num_to_add = self.num_workers - len(selected)
@@ -368,7 +345,9 @@ class AirLineEnv_Graph(gym.Env):
                     selected.update(self.np_random.choice(remaining, num_to_add, replace=False))
                 elif len(remaining) > 0:
                     selected.update(remaining)
-                    self.num_workers = len(selected)
+            else:
+                # 强制采样后人数已超过随机目标，以实际人数为准
+                self.num_workers = len(selected)
                 
             w_indices = np.array(list(selected))
             self.np_random.shuffle(w_indices)
@@ -383,18 +362,6 @@ class AirLineEnv_Graph(gym.Env):
         # 重建动态的 base_worker_x (维度随 num_workers 变化, 增加至 22 维以容纳疲劳因子)
         # 1(efficiency) + 10(skills) + 11(Padding: 1 wait, 1 free, 8 locks, 1 fatigue) = 22 dims
         self.base_worker_x = torch.cat([self.worker_static_feat, self.worker_skill_matrix, torch.zeros((self.num_workers, 11))], dim=1)
-        
-        # [P0] 工人采样后重新校验 demand，防止采样导致技能不足死锁
-        # init_hetero_data 中基于 configs.n_w 做了 demand clamp，
-        # 但 randomize_workers 抽取更少工人后，需重新 clamp
-        skill_capacity = self.worker_skill_matrix.sum(dim=0)
-        for t in range(self.num_tasks):
-            t_skill = int(self.task_static_feat[t, 1].item())
-            t_demand = int(self.task_static_feat[t, 2].item())
-            cap = int(skill_capacity[t_skill].item())
-            if t_demand > cap and cap > 0:
-                self.task_static_feat[t, 2] = float(cap)
-                self.base_task_x[t, 16] = float(cap)
         
         # 重置运行状态张量
         self.current_time = 0.0
