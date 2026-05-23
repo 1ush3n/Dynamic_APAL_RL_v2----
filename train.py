@@ -1,4 +1,11 @@
 import os
+# 修复 Linux 环境变量 OMP_NUM_THREADS 非法值导致的 libgomp 报错，同时降低多进程上下文切换开销
+omp_threads = os.environ.get("OMP_NUM_THREADS", "")
+try:
+    int(omp_threads)
+except ValueError:
+    os.environ["OMP_NUM_THREADS"] = "1"
+
 import time
 import sys
 import io
@@ -23,6 +30,11 @@ from datetime import datetime
 from environment import AirLineEnv_Graph
 from models.hb_gat_pn import HBGATPN
 from ppo_agent import PPOAgent
+import ppo_agent
+print("=" * 80)
+print(f"🔍 [DEBUG] ppo_agent loaded from: {ppo_agent.__file__}")
+print(f"🔍 [DEBUG] PPOAgent methods: {[m for m in dir(PPOAgent) if not m.startswith('_')]}")
+print("=" * 80)
 from configs import configs
 import pandas as pd
 from baselines.heuristic.baseline_ga import GeneticAlgorithmScheduler
@@ -190,7 +202,7 @@ def evaluate_model(env, agent, num_runs=1, temperature=None, writer=None, curren
             if len(env.assigned_tasks) != env.num_tasks:
                 sc_makespans.append(env.ideal_makespan * 3.0) 
                 sc_balances.append(env.ideal_station_load * 3.0)
-                dynamic_penalty = configs.deadlock_penalty_multiplier * (env.ideal_makespan / env.mean_task_time)
+                dynamic_penalty = configs.deadlock_penalty_constant
                 sc_rewards.append(total_reward - (dynamic_penalty * configs.r_coef_makespan * configs.reward_scale * 4))
                 sc_schedules.append([])
                 sc_durations.append(end_time - start_time)
@@ -266,6 +278,18 @@ def train(args):
         last_metrics = {}
         
         print("--- 开始训练 (Starting Training) ---")
+        
+        # 1. 硬件自检与主计算设备公告
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        print("=" * 70)
+        print(f"🖥️  系统硬件自检 | 激活计算设备: {device.type.upper()}")
+        if device.type == 'cuda':
+            print(f"🎮 显卡型号: {torch.cuda.get_device_name(0)}")
+            print(f"🧬 CUDA 版本: {torch.version.cuda}")
+            print(f"🎚️ 显存分配配置: 动态分配")
+        else:
+            print("⚠️ 警告: 未检测到可用 GPU，计算回退至 CPU 运行。")
+        print("=" * 70)
         
         # 接管顶层强化学习伪随机核心
         seed_cfg = configs.seed
@@ -408,6 +432,13 @@ def train(args):
             dones = [False] * num_envs
             ep_rewards = [0.0] * num_envs
             
+            # 为每个环境维护独立的轨迹细节
+            ep_makespan_penalties = [0.0] * num_envs
+            ep_std_penalties = [0.0] * num_envs
+            ep_deadlock_penalties = [0.0] * num_envs
+            ep_is_deadlock = [False] * num_envs
+            ep_task_completions = [0.0] * num_envs
+            
             # 为每个环境维护独立的轨迹缓冲区
             env_memories = [Memory() for _ in range(num_envs)]
             
@@ -427,13 +458,17 @@ def train(args):
                         if vec_env.envs[i].try_wait_for_resources():
                             continue
                         
-                        dynamic_penalty = configs.deadlock_penalty_multiplier * (vec_env.envs[i].ideal_makespan / vec_env.envs[i].mean_task_time)
+                        dynamic_penalty = configs.deadlock_penalty_constant
                         reward = -dynamic_penalty * configs.r_coef_makespan * configs.reward_scale 
                         dones[i] = True
                         if len(env_memories[i].rewards) > 0:
                             env_memories[i].rewards[-1] += reward
                             env_memories[i].is_terminals[-1] = True
                         ep_rewards[i] += reward
+                        
+                        # 记录死锁惩罚与状态
+                        ep_deadlock_penalties[i] += reward
+                        ep_is_deadlock[i] = True
                         
                 active_indices = [i for i, d in enumerate(dones) if not d]
                 if not active_indices:
@@ -462,7 +497,7 @@ def train(args):
                     t_mask, s_mask, w_mask = masks_list[i]
                     
                     if configs.ablation_no_mask and is_invalid:
-                         dynamic_penalty = configs.deadlock_penalty_multiplier * (vec_env.envs[i].ideal_makespan / vec_env.envs[i].mean_task_time)
+                         dynamic_penalty = configs.deadlock_penalty_constant
                          reward = -dynamic_penalty * configs.r_coef_makespan * configs.reward_scale 
                          dones[i] = True      
                          
@@ -477,6 +512,10 @@ def train(args):
                          env_memories[i].values.append(val_tensor)
                          ep_rewards[i] += reward
                          actions[i] = None
+                          
+                         # 记录死锁惩罚与状态 (消融无掩码情况)
+                         ep_deadlock_penalties[i] += reward
+                         ep_is_deadlock[i] = True
                     else:
                          actions[i] = action
                          
@@ -498,6 +537,11 @@ def train(args):
                         ep_rewards[i] += step_rewards[i]
                         dones[i] = step_dones[i]
                         states[i] = next_states[i]
+                        
+                        # 累加奖励细节用于 TensorBoard 拆解监控
+                        info = infos[i]
+                        ep_makespan_penalties[i] += info.get('makespan_penalty', 0.0)
+                        ep_std_penalties[i] += info.get('std_penalty', 0.0)
             
             # Episode Summary
             avg_reward = sum(ep_rewards) / num_envs
@@ -506,10 +550,30 @@ def train(args):
             for i in range(num_envs):
                 ep_makespan = np.max(vec_env.envs[i].station_wall_clock) if len(vec_env.envs[i].assigned_tasks) > 0 else 0.0
                 makespans.append(ep_makespan)
+                
+                # 计算任务完成率 (百分比)
+                num_tasks_done = len(vec_env.envs[i].assigned_tasks)
+                total_tasks = vec_env.envs[i].num_tasks
+                ep_task_completions[i] = (num_tasks_done / total_tasks) * 100.0
+                
             avg_makespan = sum(makespans) / num_envs
+            
+            # 计算 Batch 汇总诊断指标
+            deadlock_rate = sum(ep_is_deadlock) / num_envs
+            avg_task_completion = sum(ep_task_completions) / num_envs
+            avg_makespan_penalty = sum(ep_makespan_penalties) / num_envs
+            avg_std_penalty = sum(ep_std_penalties) / num_envs
+            avg_deadlock_penalty = sum(ep_deadlock_penalties) / num_envs
                 
             writer.add_scalar('Reward/Episode_Avg', avg_reward, ep)
             writer.add_scalar('Train/WallClock_Makespan_Avg', avg_makespan, ep)
+            
+            # 详细诊断监控指标写入 TensorBoard
+            writer.add_scalar('Train/Deadlock_Rate_Batch', deadlock_rate, ep)
+            writer.add_scalar('Train/Avg_Task_Completion_Rate', avg_task_completion, ep)
+            writer.add_scalar('RewardDetail/Makespan_Penalty_Mean', avg_makespan_penalty, ep)
+            writer.add_scalar('RewardDetail/Load_Balance_Penalty_Mean', avg_std_penalty, ep)
+            writer.add_scalar('RewardDetail/Deadlock_Penalty_Mean', avg_deadlock_penalty, ep)
             
             status_strs = ["DEADLOCK" if len(vec_env.envs[i].assigned_tasks) < vec_env.envs[i].num_tasks else "COMPLETED" for i in range(num_envs)]
             print(f"Episode {ep} | Avg Reward: {avg_reward:.2f} | Avg Makespan: {avg_makespan:.1f} | Statuses: {status_strs}")
@@ -559,7 +623,7 @@ def train(args):
                     if len(env.dataset_pool) > 1:
                         import random
                         next_idx = random.randint(0, len(env.dataset_pool) - 1)
-                        env.switch_dataset(next_idx)
+                        vec_env.switch_dataset_all(next_idx)
                         print(f"      🔄 [Alternating Training] 已切图至: {env.dataset_pool[next_idx]['file_path']} (Nodes: {env.num_tasks})")
                 
             # 定期评估与保存

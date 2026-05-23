@@ -29,22 +29,118 @@ class ActionMasker:
         else:
             queue_ok = np.ones(env.num_workers, dtype=bool)
             
-        # 2. 向量化极速动作掩码计算
-        task_mask_v, station_mask_v, worker_mask_v = self._get_masks_vectorized(queue_ok)
+        enable_tensor_mask = getattr(configs, 'enable_gpu_tensor_masking', True)
         
-        # 3. 双路影子比对强校验 (防 Bug 护盾)
+        if enable_tensor_mask:
+            task_mask_res, station_mask_res, worker_mask_res = self._get_masks_tensorized(queue_ok)
+        else:
+            task_mask_res, station_mask_res, worker_mask_res = self._get_masks_vectorized(queue_ok)
+        
+        # 2. 双路影子比对强校验 (防 Bug 护盾)
         if getattr(configs, 'enable_shadow_mask_verification', True):
             task_mask_l, station_mask_l, worker_mask_l = self._get_masks_legacy(queue_ok)
+            task_mask_v, station_mask_v, worker_mask_v = self._get_masks_vectorized(queue_ok)
             
             # 使用 assert 验证绝对一致性
-            assert torch.equal(task_mask_v, task_mask_l), \
-                f"🚨 [Mask Alignment Error] Task Mask 向量化不一致！\n向量化: {task_mask_v}\n旧循环: {task_mask_l}"
-            assert torch.equal(station_mask_v, station_mask_l), \
-                f"🚨 [Mask Alignment Error] Station Mask 向量化不一致！\n向量化: {station_mask_v}\n旧循环: {station_mask_l}"
-            assert torch.equal(worker_mask_v, worker_mask_l), \
-                f"🚨 [Mask Alignment Error] Worker Mask 向量化不一致！\n向量化: {worker_mask_v}\n旧循环: {worker_mask_l}"
+            # 无论返回哪一路，都需要确保在 CPU/GPU 各种计算下的结果都严格等于 Legacy 循环算出来的结果
+            assert torch.equal(task_mask_res.cpu(), task_mask_l.cpu()), \
+                f"🚨 [Mask Alignment Error] Tensorized Task Mask 不一致！\nTensorized: {task_mask_res.cpu()}\n旧循环: {task_mask_l.cpu()}"
+            assert torch.equal(station_mask_res.cpu(), station_mask_l.cpu()), \
+                f"🚨 [Mask Alignment Error] Tensorized Station Mask 不一致！\nTensorized: {station_mask_res.cpu()}\n旧循环: {station_mask_l.cpu()}"
+            assert torch.equal(worker_mask_res.cpu(), worker_mask_l.cpu()), \
+                f"🚨 [Mask Alignment Error] Tensorized Worker Mask 不一致！\nTensorized: {worker_mask_res.cpu()}\n旧循环: {worker_mask_l.cpu()}"
                 
-        return task_mask_v, station_mask_v, worker_mask_v
+            assert torch.equal(task_mask_v.cpu(), task_mask_l.cpu()), \
+                f"🚨 [Mask Alignment Error] Vectorized Task Mask 不一致！\nVectorized: {task_mask_v.cpu()}\n旧循环: {task_mask_l.cpu()}"
+            assert torch.equal(station_mask_v.cpu(), station_mask_l.cpu()), \
+                f"🚨 [Mask Alignment Error] Vectorized Station Mask 不一致！\nVectorized: {station_mask_v.cpu()}\n旧循环: {station_mask_l.cpu()}"
+            assert torch.equal(worker_mask_v.cpu(), worker_mask_l.cpu()), \
+                f"🚨 [Mask Alignment Error] Vectorized Worker Mask 不一致！\nVectorized: {worker_mask_v.cpu()}\n旧循环: {worker_mask_l.cpu()}"
+                
+        return task_mask_res, station_mask_res, worker_mask_res
+
+    def _get_masks_tensorized(self, queue_ok: np.ndarray) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """
+        基于 PyTorch GPU/CPU 张量广播与并行矩阵乘法的极速动作掩码计算算法
+        """
+        env = self.env
+        from configs import configs
+        max_slots = getattr(configs, 'max_slots_per_station', 3)
+        t_device = env.worker_skill_matrix.device
+        
+        # 初始化默认都是 Masked (True)
+        task_mask = torch.ones(env.num_tasks, dtype=torch.bool, device=t_device)
+        station_mask = torch.ones((env.num_tasks, env.num_stations), dtype=torch.bool, device=t_device)
+        worker_mask = ~torch.from_numpy(queue_ok).to(t_device)
+        
+        task_status = torch.from_numpy(env.task_status).to(device=t_device, dtype=torch.long)
+        ready_indices = torch.where(task_status == 1)[0]
+        if len(ready_indices) == 0:
+            return task_mask, station_mask, worker_mask
+            
+        # [Dynamic Events] 排除物料延迟到达的工序
+        if hasattr(env, 'task_material_ready'):
+            mat_ready = torch.from_numpy(env.task_material_ready).to(device=t_device, dtype=torch.float32)
+            # 在已 Ready 的工序中，只有物料就绪时间 <= 当前时间 的才算合法
+            valid_mat_mask = mat_ready[ready_indices] <= env.current_time + 1e-5
+            ready_indices = ready_indices[valid_mat_mask]
+            if len(ready_indices) == 0:
+                return task_mask, station_mask, worker_mask
+                
+        # 1. 判定前驱任务所赋予的最小站位 min_stations
+        min_stations_np = np.zeros(len(ready_indices), dtype=int)
+        ready_indices_cpu = ready_indices.cpu().numpy()
+        for idx, t in enumerate(ready_indices_cpu):
+            preds = env.predecessors[t]
+            if len(preds) > 0:
+                min_stations_np[idx] = max([env.task_station_map.get(p, -1) for p in preds], default=0)
+        min_stations = torch.from_numpy(min_stations_np).to(device=t_device, dtype=torch.long)
+        
+        fixed = torch.from_numpy(env.fixed_stations[ready_indices_cpu]).to(device=t_device, dtype=torch.long)
+        max_allowed = torch.from_numpy(env.max_allowed_stations[ready_indices_cpu]).to(device=t_device, dtype=torch.long)
+        
+        # 2. 产生站位合法区间掩码: [len(ready_indices), num_stations]
+        stations = torch.arange(env.num_stations, device=t_device)[None, :]
+        in_range_normal = (stations >= min_stations[:, None]) & (stations <= max_allowed[:, None])
+        in_range_fixed = (stations == fixed[:, None])
+        station_in_range = torch.where(fixed[:, None] != -1, in_range_fixed, in_range_normal)
+        
+        # 3. 判定工位槽位容量可用性: [num_stations]
+        slots_avail_list = []
+        for s in range(env.num_stations):
+            allowed = env.station_available_slots[s] if hasattr(env, 'station_available_slots') else max_slots
+            slots_avail_list.append(bool(len(env.station_task_finish_times[s]) < allowed))
+        slots_avail = torch.from_numpy(np.array(slots_avail_list, dtype=bool)).to(t_device)
+        
+        # 4. 基于矩阵乘法计算各 Ready 工序在各 Station 上满足条件的可用工人数
+        task_static_feat_device = env.task_static_feat.to(t_device)
+        req_skills = task_static_feat_device[ready_indices, 1].long()
+        req_demands = task_static_feat_device[ready_indices, 2].long()
+        
+        free_skills = env.worker_skill_matrix.to(t_device)
+        skills_mask = free_skills[:, req_skills] > 0.5 # [num_workers, len(ready_indices)]
+        
+        free_locks = torch.from_numpy(env.worker_locks).to(device=t_device, dtype=torch.long)
+        stations_1based = torch.arange(env.num_stations, device=t_device) + 1
+        lock_compat = (free_locks[:, None] == 0) | (free_locks[:, None] == stations_1based[None, :])
+        
+        queue_ok_tensor = torch.from_numpy(queue_ok).to(t_device)
+        compat_and_queue = lock_compat & queue_ok_tensor[:, None] # [num_workers, num_stations]
+        
+        # 矩阵点积计算：[len(ready_indices), num_stations]
+        avail_count = torch.matmul(
+            skills_mask.t().float(),
+            compat_and_queue.float()
+        )
+        
+        # 5. 校验工人数与物理容量约束
+        valid_pair = station_in_range & slots_avail[None, :] & (avail_count >= req_demands[:, None])
+        
+        # 6. 装填掩码
+        station_mask[ready_indices, :] = ~valid_pair
+        task_mask[ready_indices] = ~valid_pair.any(dim=1)
+        
+        return task_mask, station_mask, worker_mask
 
     def _get_masks_vectorized(self, queue_ok: np.ndarray) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """
@@ -61,12 +157,12 @@ class ActionMasker:
         ready_indices = np.where(env.task_status == 1)[0]
         if len(ready_indices) == 0:
             return (
-                torch.tensor(task_mask_np, dtype=torch.bool),
-                torch.tensor(station_mask_np, dtype=torch.bool),
-                torch.tensor(~queue_ok, dtype=torch.bool)
+                torch.from_numpy(task_mask_np).to(torch.bool),
+                torch.from_numpy(station_mask_np).to(torch.bool),
+                torch.from_numpy(~queue_ok).to(torch.bool)
             )
             
-        free_skills = env.worker_skill_matrix.numpy()
+        free_skills = env.worker_skill_matrix.cpu().numpy()
         free_locks = env.worker_locks
         
         # [Dynamic Events] 排除物料延迟到达的工序
@@ -74,9 +170,9 @@ class ActionMasker:
             ready_indices = np.array([t for t in ready_indices if env.task_material_ready[t] <= env.current_time + 1e-5])
             if len(ready_indices) == 0:
                 return (
-                    torch.tensor(task_mask_np, dtype=torch.bool),
-                    torch.tensor(station_mask_np, dtype=torch.bool),
-                    torch.tensor(~queue_ok, dtype=torch.bool)
+                    torch.from_numpy(task_mask_np).to(torch.bool),
+                    torch.from_numpy(station_mask_np).to(torch.bool),
+                    torch.from_numpy(~queue_ok).to(torch.bool)
                 )
                 
         # 1. 向量化计算前驱任务所能赋予的最小站位 min_stations
@@ -102,8 +198,8 @@ class ActionMasker:
         ], dtype=bool)
         
         # 4. 基于矩阵乘法计算各 Ready 工序在各 Station 上满足条件的可用工人数
-        req_skills = env.task_static_feat[ready_indices, 1].long().numpy()
-        req_demands = env.task_static_feat[ready_indices, 2].long().numpy()
+        req_skills = env.task_static_feat[ready_indices, 1].long().cpu().numpy()
+        req_demands = env.task_static_feat[ready_indices, 2].long().cpu().numpy()
         
         # skills_mask: [num_workers, len(ready_indices)]
         skills_mask = free_skills[:, req_skills] > 0.5
@@ -124,9 +220,9 @@ class ActionMasker:
         station_mask_np[ready_indices, :] = ~valid_pair
         task_mask_np[ready_indices] = ~np.any(valid_pair, axis=1)
         
-        worker_mask = torch.tensor(~queue_ok, dtype=torch.bool)
-        task_mask = torch.tensor(task_mask_np, dtype=torch.bool)
-        station_mask = torch.tensor(station_mask_np, dtype=torch.bool)
+        worker_mask = torch.from_numpy(~queue_ok).to(torch.bool)
+        task_mask = torch.from_numpy(task_mask_np).to(torch.bool)
+        station_mask = torch.from_numpy(station_mask_np).to(torch.bool)
         
         return task_mask, station_mask, worker_mask
 
@@ -138,13 +234,13 @@ class ActionMasker:
         from configs import configs
         max_slots = getattr(configs, 'max_slots_per_station', 3)
         
-        worker_mask = torch.tensor(~queue_ok, dtype=torch.bool)
+        worker_mask = torch.from_numpy(~queue_ok).to(torch.bool)
         
         task_mask = torch.ones(env.num_tasks, dtype=torch.bool)
         station_mask = torch.ones((env.num_tasks, env.num_stations), dtype=torch.bool)
         
         ready_indices = np.where(env.task_status == 1)[0]
-        free_skills = env.worker_skill_matrix.numpy() 
+        free_skills = env.worker_skill_matrix.cpu().numpy() 
         free_locks = env.worker_locks
         
         for t in ready_indices:

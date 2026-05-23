@@ -1,0 +1,233 @@
+import torch
+from torch_geometric.data import Batch
+import numpy as np
+from typing import Any
+from configs import configs
+
+class GPUBatchGraphManager:
+    """
+    预分配 GPU 批量异构图模板管理器。
+    用于在 PPO 更新时，直接在 GPU 显存端批量覆写节点特征和动态边关系，
+    从而彻底规避 CPU 端的 PyG DataLoader 拼接瓶颈和 CPU 图重建开销。
+    """
+    def __init__(self, device: torch.device):
+        self.device = device
+        # 缓存 (dataset_idx, batch_size) 对应的 Batch 模板，防重复分配显存
+        self.templates = {}
+        
+    def get_batch_template(self, env: Any, batch_size: int, dataset_idx: int):
+        key = (dataset_idx, batch_size)
+        if key not in self.templates:
+            ctx = env.dataset_pool[dataset_idx]
+            base_data = ctx['base_data']
+            
+            # 预先生成 batch_size 个静态大图，拼接成大 Batch 并常驻 GPU 显存
+            data_list = [base_data.clone() for _ in range(batch_size)]
+            batch_temp = Batch.from_data_list(data_list).to(self.device)
+            self.templates[key] = batch_temp
+        return self.templates[key]
+
+    def batched_rebuild_on_gpu(self, snapshots: list, env: Any):
+        """
+        核心全张量化 GPU 原地特征覆写与动态边装配算法。
+        """
+        batch_size = len(snapshots)
+        dataset_idx = snapshots[0].get('dataset_idx', 0)
+        ctx = env.dataset_pool[dataset_idx]
+        
+        num_tasks = ctx['num_tasks']
+        num_workers = len(snapshots[0]['worker_free_time'])
+        num_stations = ctx['base_station_x'].shape[0]
+        mean_task_time = ctx['mean_task_time']
+        ideal_station_load = ctx['ideal_station_load']
+        
+        # 1. 取得 GPU 预分配的大 Batch 图模板
+        batch_template = self.get_batch_template(env, batch_size, dataset_idx)
+        t_device = self.device
+        
+        # 2. 覆盖静态特征以防污染
+        # ① Task 静态特征
+        batch_template['task'].x = ctx['base_task_x'].to(t_device).repeat(batch_size, 1)
+        # ② Worker 静态特征 (需根据每个 snapshot 实际被选中的工人 base_worker_x 拼接)
+        base_worker_x_batch = torch.cat([snap['base_worker_x'] for snap in snapshots], dim=0).to(t_device)
+        batch_template['worker'].x = base_worker_x_batch
+        # ③ Station 静态特征
+        batch_template['station'].x = ctx['base_station_x'].to(t_device).repeat(batch_size, 1)
+        
+        # 3. 收集 batch 中所有环境的状态数据
+        statuses = []
+        mat_readies = []
+        current_times = []
+        
+        worker_free_times = []
+        worker_locks = []
+        worker_cum_work = []
+        worker_last_end = []
+        
+        station_loads = []
+        station_slots = []
+        
+        # 收集工位等待时间矩阵 (batch_size, num_stations)
+        station_wait_times = np.zeros((batch_size, num_stations), dtype=np.float32)
+        
+        # 收集动态边的连接索引
+        ts_src, ts_dst = [], []
+        tw_src, tw_dst = [], []
+        can_do_src, can_do_dst = [], []
+        
+        max_slots = getattr(configs, 'max_slots_per_station', 3)
+        
+        for b_i, snap in enumerate(snapshots):
+            task_offset = b_i * num_tasks
+            station_offset = b_i * num_stations
+            worker_offset = b_i * num_workers
+            
+            cur_t = snap['current_time']
+            current_times.append(cur_t)
+            
+            statuses.append(snap['task_status'])
+            mat_readies.append(snap.get('task_material_ready', np.zeros(num_tasks)))
+            
+            worker_free_times.append(snap['worker_free_time'])
+            worker_locks.append(snap['worker_locks'])
+            worker_cum_work.append(snap.get('worker_cumulative_work', np.zeros(num_workers)))
+            worker_last_end.append(snap.get('worker_last_busy_end', np.zeros(num_workers)))
+            
+            station_loads.append(snap['station_loads'])
+            allowed_slots = snap.get('station_available_slots', np.full(num_stations, max_slots))
+            station_slots.append(allowed_slots)
+            
+            # can_do 边偏移与收集
+            snap_can_do = snap['can_do_edge_index']
+            if isinstance(snap_can_do, np.ndarray):
+                snap_can_do_t = torch.from_numpy(snap_can_do)
+            else:
+                snap_can_do_t = snap_can_do
+            can_do_src.append(snap_can_do_t[0] + worker_offset)
+            can_do_dst.append(snap_can_do_t[1] + task_offset)
+            
+            # 解析已指派的活动工序列表以计算槽位释放等待时间
+            station_finish_lists = [[] for _ in range(num_stations)]
+            for t_id, s_id, team, start_t, finish_t in snap['assigned_tasks']:
+                if s_id != -1:
+                    ts_src.append(t_id + task_offset)
+                    ts_dst.append(s_id + station_offset)
+                    for w_id in team:
+                        tw_src.append(t_id + task_offset)
+                        tw_dst.append(w_id + worker_offset)
+                    
+                    if finish_t > cur_t:
+                        station_finish_lists[s_id].append(finish_t)
+                        
+            for s in range(num_stations):
+                lst = station_finish_lists[s]
+                lst.sort()
+                lim = allowed_slots[s]
+                if len(lst) >= lim:
+                    station_wait_times[b_i, s] = max(0.0, lst[0] - cur_t)
+                    
+        # 4. 大 Tensor 打包与单次 H2D (Host-to-Device) 传输
+        flat_status = torch.tensor(np.concatenate(statuses), dtype=torch.long, device=t_device)
+        flat_mat_ready = torch.tensor(np.concatenate(mat_readies), dtype=torch.float32, device=t_device)
+        flat_current_times_t = torch.tensor(current_times, dtype=torch.float32, device=t_device).repeat_interleave(num_tasks)
+        
+        flat_free_time = torch.tensor(np.concatenate(worker_free_times), dtype=torch.float32, device=t_device)
+        flat_current_times_w = torch.tensor(current_times, dtype=torch.float32, device=t_device).repeat_interleave(num_workers)
+        flat_locks = torch.tensor(np.concatenate(worker_locks), dtype=torch.long, device=t_device)
+        flat_cum = torch.tensor(np.concatenate(worker_cum_work), dtype=torch.float32, device=t_device)
+        flat_last = torch.tensor(np.concatenate(worker_last_end), dtype=torch.float32, device=t_device)
+        
+        flat_loads = torch.tensor(np.concatenate(station_loads), dtype=torch.float32, device=t_device)
+        flat_slots = torch.tensor(np.concatenate(station_slots), dtype=torch.float32, device=t_device)
+        flat_station_wait = torch.tensor(station_wait_times, dtype=torch.float32, device=t_device).view(-1)
+        
+        # 5. 原地特征快速覆写 (In-place Broadcasting)
+        # ① Task 特征
+        batch_template['task'].x[:, 1:5] = 0.0
+        batch_template['task'].x[torch.arange(batch_size * num_tasks, device=t_device), flat_status + 1] = 1.0
+        wait_t = torch.clamp(flat_mat_ready - flat_current_times_t, min=0.0)
+        batch_template['task'].x[:, 17] = torch.log1p(wait_t / mean_task_time)
+        
+        # ② Worker 特征
+        wait_w = torch.clamp(flat_free_time - flat_current_times_w, min=0.0)
+        batch_template['worker'].x[:, 11] = torch.log1p(wait_w / mean_task_time)
+        batch_template['worker'].x[:, 12] = (flat_free_time <= flat_current_times_w).float()
+        
+        batch_template['worker'].x[:, 13:21] = 0.0
+        flat_locks_clamped = torch.clamp(flat_locks, max=7)
+        batch_template['worker'].x[torch.arange(batch_size * num_workers, device=t_device), 13 + flat_locks_clamped] = 1.0
+        
+        # GPU 疲劳系数自适应计算
+        fatigue_recovery_ratio = getattr(configs, 'fatigue_recovery_ratio', 0.5)
+        fatigue_threshold = getattr(configs, 'fatigue_threshold_hours', 4.0)
+        fatigue_decay = getattr(configs, 'fatigue_decay_slope', 0.05)
+        fatigue_floor = getattr(configs, 'fatigue_efficiency_floor', 0.60)
+        
+        idle_time = torch.clamp(flat_current_times_w - flat_last, min=0.0)
+        has_last = (flat_last > 0) & (flat_current_times_w > flat_last)
+        
+        cum_work = flat_cum.clone()
+        cum_work[has_last] = torch.clamp(flat_cum[has_last] - idle_time[has_last] * fatigue_recovery_ratio, min=0.0)
+        
+        overtime = torch.clamp(cum_work - fatigue_threshold, min=0.0)
+        fatigue_f = torch.clamp(1.0 - fatigue_decay * overtime / (fatigue_threshold * 2), min=fatigue_floor)
+        batch_template['worker'].x[:, 21] = fatigue_f
+        
+        # ③ Station 特征
+        batch_template['station'].x[:, 0] = flat_loads / max(1.0, ideal_station_load)
+        
+        # 负载竞争占比
+        loads_tensor = flat_loads.view(batch_size, num_stations)
+        sum_loads = loads_tensor.sum(dim=1, keepdim=True)
+        max_load = loads_tensor.max(dim=1, keepdim=True)[0]
+        
+        rel_loads = loads_tensor / (sum_loads + 1e-6)
+        max_rel_loads = loads_tensor / (max_load + 1e-6)
+        
+        batch_template['station'].x[:, 5] = rel_loads.view(-1)
+        batch_template['station'].x[:, 6] = max_rel_loads.view(-1)
+        
+        batch_template['station'].x[:, 7] = flat_slots / max_slots
+        batch_template['station'].x[:, 4] = torch.log1p(flat_station_wait / mean_task_time)
+        
+        # 宏观锁与工人流动分布特征
+        locks_tensor = flat_locks.view(batch_size, num_workers)
+        is_free_tensor = (flat_free_time <= flat_current_times_w).view(batch_size, num_workers)
+        
+        mobile_count = (locks_tensor == 0).sum(dim=1, keepdim=True).float()
+        batch_template['station'].x[:, 2] = (mobile_count / num_workers).repeat_interleave(num_stations).view(-1)
+        
+        for s in range(num_stations):
+            s_act = s + 1
+            bound_count = (locks_tensor == s_act).sum(dim=1, keepdim=True).float()
+            free_bound_count = ((locks_tensor == s_act) & is_free_tensor).sum(dim=1, keepdim=True).float()
+            
+            station_indices = torch.arange(s, batch_size * num_stations, num_stations, device=t_device)
+            batch_template['station'].x[station_indices, 1] = (bound_count / num_workers).squeeze(1)
+            batch_template['station'].x[station_indices, 3] = (free_bound_count / num_workers).squeeze(1)
+            
+        # 6. 动态边关系写入
+        # ① Assigned 关系边
+        if ts_src:
+            batch_template['task', 'assigned_to', 'station'].edge_index = torch.tensor([ts_src, ts_dst], dtype=torch.long, device=t_device)
+            batch_template['station', 'has_task', 'task'].edge_index = torch.stack([
+                batch_template['task', 'assigned_to', 'station'].edge_index[1],
+                batch_template['task', 'assigned_to', 'station'].edge_index[0]
+            ], dim=0)
+        else:
+            batch_template['task', 'assigned_to', 'station'].edge_index = torch.empty((2, 0), dtype=torch.long, device=t_device)
+            batch_template['station', 'has_task', 'task'].edge_index = torch.empty((2, 0), dtype=torch.long, device=t_device)
+            
+        # ② Done_by 关系边
+        if tw_src:
+            batch_template['task', 'done_by', 'worker'].edge_index = torch.tensor([tw_src, tw_dst], dtype=torch.long, device=t_device)
+        else:
+            batch_template['task', 'done_by', 'worker'].edge_index = torch.empty((2, 0), dtype=torch.long, device=t_device)
+            
+        # ③ Can_do 关系边覆写
+        batch_template['worker', 'can_do', 'task'].edge_index = torch.stack([
+            torch.cat(can_do_src, dim=0),
+            torch.cat(can_do_dst, dim=0)
+        ], dim=0).to(t_device)
+        
+        return batch_template

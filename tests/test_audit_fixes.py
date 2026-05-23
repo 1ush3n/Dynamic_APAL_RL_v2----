@@ -25,9 +25,10 @@ class TestAuditFixes(unittest.TestCase):
         self.assertEqual(configs.num_envs, 4)
 
     def test_config_reward_scale(self):
-        """测试 configs.py 中 reward_scale 和 c_policy 是否已修正"""
-        self.assertAlmostEqual(configs.reward_scale, 0.02)
-        self.assertAlmostEqual(configs.c_policy, 0.02)
+        """测试 configs.py 中 reward_scale 和 c_policy 是否已对齐 SMC 旧版经验值"""
+        self.assertAlmostEqual(configs.reward_scale, 0.005)
+        self.assertAlmostEqual(configs.c_policy, 1.0)
+        self.assertAlmostEqual(configs.c_value, 0.5)
 
     def test_max_time_initialization(self):
         """测试 environment.py 中 max_time 的初始化"""

@@ -27,7 +27,9 @@ def _worker(conn, make_env_fn: Callable[[int], Any], index: int):
     try:
         env = make_env_fn(index)
     except Exception as e:
-        conn.send(("INIT_ERROR", e))
+        import traceback
+        tb_str = traceback.format_exc()
+        conn.send(("INIT_ERROR", tb_str))
         conn.close()
         return
 
@@ -120,6 +122,14 @@ def _worker(conn, make_env_fn: Callable[[int], Any], index: int):
                 # 兜底接口，通常只由本地 Proxy 直接执行，此处仅作向下兼容
                 res = env.rebuild_state_from_snapshot(data)
                 conn.send(("OK", res))
+                
+            elif cmd == 'initialize_dataset_context':
+                idx = data
+                ctx = env.dataset_pool[idx]
+                if 'base_data' not in ctx:
+                    env._build_static_context(ctx)
+                # 将序列化后的完整静态 ctx 缓存传回主进程
+                conn.send(("OK", ctx))
                 
             elif cmd == 'close':
                 conn.send(("OK", None))
@@ -233,6 +243,16 @@ class EnvProxy:
         ctx_idx = snapshot.get('dataset_idx', 0)
         ctx = self.dataset_pool[ctx_idx]
         
+        # 防御机制：如果该数据集尚未在代理端加载 base_data，发送紧急 IPC 请求子进程就地初始化
+        if 'base_data' not in ctx:
+            self._conn.send(('initialize_dataset_context', ctx_idx))
+            status, val = self._conn.recv()
+            if status == "OK":
+                self.dataset_pool[ctx_idx] = val
+                ctx = self.dataset_pool[ctx_idx]
+            else:
+                raise val
+
         data = ctx['base_data'].clone()
         
         # 1. 重建任务节点特征
@@ -242,7 +262,7 @@ class EnvProxy:
         
         snap_mat = snapshot.get('task_material_ready', np.zeros(ctx['num_tasks']))
         wait_times_t = np.maximum(0, snap_mat - snapshot['current_time'])
-        task_x[:, 17] = torch.tensor(wait_times_t, dtype=torch.float) / ctx['mean_task_time']
+        task_x[:, 17] = torch.log1p(torch.tensor(wait_times_t, dtype=torch.float) / ctx['mean_task_time'])
         
         data['task'].x = task_x
         
@@ -251,7 +271,7 @@ class EnvProxy:
         worker_x = snapshot['base_worker_x'].clone()
         
         wait_times_w = np.maximum(0, snapshot['worker_free_time'] - snapshot['current_time'])
-        worker_x[:, 11] = torch.tensor(wait_times_w, dtype=torch.float) / ctx['mean_task_time']
+        worker_x[:, 11] = torch.log1p(torch.tensor(wait_times_w, dtype=torch.float) / ctx['mean_task_time'])
         
         is_free_bool = (snapshot['worker_free_time'] <= snapshot['current_time'])
         worker_x[:, 12] = torch.tensor(is_free_bool, dtype=torch.float)
@@ -286,6 +306,13 @@ class EnvProxy:
         station_x = ctx['base_station_x'].clone()
         station_x[:, 0] = torch.tensor(snapshot['station_loads'], dtype=torch.float) / max(1.0, ctx['ideal_station_load'])
         
+        # 重建 Relative Load Competition 特征 (station_x[:, 5] 和 [:, 6])
+        snap_loads = snapshot['station_loads']
+        sum_loads = np.sum(snap_loads)
+        max_load = np.max(snap_loads)
+        station_x[:, 5] = torch.tensor(snap_loads / (sum_loads + 1e-6), dtype=torch.float)
+        station_x[:, 6] = torch.tensor(snap_loads / (max_load + 1e-6), dtype=torch.float)
+        
         max_slots = getattr(configs, 'max_slots_per_station', 3)
         snap_slots = snapshot.get('station_available_slots', np.full(num_stations, max_slots))
         station_x[:, 7] = torch.tensor(snap_slots, dtype=torch.float) / max_slots
@@ -293,12 +320,29 @@ class EnvProxy:
         global_mobile_count = np.sum(snap_locks == 0)
         station_x[:, 2] = float(global_mobile_count) / snap_num_workers
         
+        # 重建站位槽位释放时间特征 (station_x[s, 4])
+        station_finish_lists = [[] for _ in range(num_stations)]
+        for t_id, s_id, team, start_t, finish_t in snapshot['assigned_tasks']:
+            if s_id != -1 and finish_t > snapshot['current_time']:
+                station_finish_lists[s_id].append(finish_t)
+                
+        import math
         for s in range(num_stations):
             bound_count = np.sum(snap_locks == s + 1)
             station_x[s, 1] = float(bound_count) / snap_num_workers
             
             free_and_bound = np.sum((snap_locks == s + 1) & is_free_bool)
             station_x[s, 3] = float(free_and_bound) / snap_num_workers
+            
+            # 计算槽位释放时间并应用对数归一化
+            lst = station_finish_lists[s]
+            lst.sort()
+            allowed_slots = snap_slots[s]
+            if len(lst) >= allowed_slots:
+                wait_time_s = max(0.0, lst[0] - snapshot['current_time'])
+            else:
+                wait_time_s = 0.0
+            station_x[s, 4] = math.log1p(wait_time_s / ctx['mean_task_time'])
             
         data['station'].x = station_x
         
@@ -425,6 +469,19 @@ class VectorEnv:
     def get_state_snapshot_all(self) -> List[dict]:
         """获取所有环境当前的静态状态缓存"""
         return [env.get_state_snapshot() for env in self.envs]
+
+    def switch_dataset_all(self, idx: int):
+        """同步广播命令给所有并行子进程切换相同的数据集"""
+        for i in range(self.num_envs):
+            self.parent_conns[i].send(('switch_dataset', idx))
+            
+        for i in range(self.num_envs):
+            status, val = self.parent_conns[i].recv()
+            if status == "OK":
+                self.envs[i].update_static_properties(val)
+                self.envs[i].update_dynamic_properties(val)
+            else:
+                raise val
 
     def close(self):
         if self.closed:

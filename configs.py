@@ -14,20 +14,20 @@ class Config:
     # ------------------
     # 环境与图相关 (Environment & Graph)
     # ------------------
-    n_m: int = 3                         # 站位数量 (Stations)
+    n_m: int = 5                         # 站位数量 (Stations)
     n_w_max: int = 100                   # 工人池总上限 (最大可配置的工人数量，固定池容量)
     n_w_min: int = 60                    # 每回合训练随机抽取的最小工人数 (Domain Randomization)
     n_w: int = 80                        # 每回合训练抽取的最大工人数，及验证(Eval)阶段固定的工人数
-    max_slots_per_station: int = 15       # 每站位同时执行的最大工序数（物理工位槽）
+    max_slots_per_station: int = 3       # 每站位同时执行的最大工序数（物理工位槽）
     
     # ------------------
     # 模型超参数 (Model Hyperparameters)
     # ------------------
     hidden_dim: int = 128                # 隐藏层维度 (Embedding Size)
-    num_gat_layers: int = 7              # GAT 层数 (Message Passing Depth)
+    num_gat_layers: int = 5              # GAT 层数 (Message Passing Depth)
     num_heads: int = 4                   # 多头注意力头数 (Attention Heads)
     use_leaky_relu: bool = True          # [新增] 是否在深层网络和Critic中使用 LeakyReLU 以防止梯度消失/ReLU死亡
-    use_layer_norm: bool = True          # [新增] 是否在特征嵌入和GAT中使用 LayerNorm (关闭可能有助于保留绝对尺度差异)
+    use_layer_norm: bool = False          # [新增] 是否在特征嵌入和GAT中使用 LayerNorm (关闭可能有助于保留绝对尺度差异)
     
     task_feat_dim: int = 18              # Task Node Input Features (17 -> 18, 新增物料等待时间)
     worker_feat_dim: int = 22            # Worker Node Input Features (21 -> 22, 新增疲劳系数)
@@ -93,16 +93,17 @@ class Config:
     
     estimated_cmax_station_slots: float = 3.0 
     
-    c_policy: float = 0.02                  # Policy Loss 权重
-    c_value: float = 2.0                   # Critic 价值损失权重
+    c_policy: float = 1.0                  # Policy Loss 权重
+    c_value: float = 0.5                   # Critic 价值损失权重
     
     r_coef_makespan: float = 1.0           # 宏观目标：Makespan 下班时间推移惩罚
     deadlock_penalty_multiplier: float = 1.5 # 死锁惩罚项 (相对于理想总完工时间的倍数)
-    reward_scale: float = 0.02            # 全局奖励缩放乘数
+    deadlock_penalty_constant: float = 50.0  # 恒定且温和的死锁罚分常数，不随图纸大小发生海啸式抖动
+    reward_scale: float = 0.005            # 全局奖励缩放乘数
     
-    use_dense_progress_reward: bool = True  # 是否启用密集进度引导奖励
+    use_dense_progress_reward: bool = False  # 是否启用密集进度引导奖励
     r_coef_progress: float = 2.0            # 密集进度奖励的系数
-    enable_cpm_reward: bool = True          # 是否启用关键路径CPM重塑奖励
+    enable_cpm_reward: bool = False          # 是否启用关键路径CPM重塑奖励
     enable_worker_queue_mask: bool = False   # 是否启用限制工人排队拥堵的动作掩码
     max_worker_queue_ratio: float = 10.0     # 允许工人最大排队时间比例（排队时间 / 平均任务工时）
     use_shared_trunk: bool = False           # 是否开启共享 Actor/Critic 图表征网络骨干
@@ -127,7 +128,9 @@ class Config:
     use_ema: bool = False                 # 使用 ScheduleFree 时必须关闭传统的 EMA
     ema_decay: float = 0.995               
     
-
+    enable_gpu_batch_rebuild: bool = True  # 是否启用 GPU 预分配 Batch 大图原地特征更新
+    enable_gpu_tensor_masking: bool = True # 是否启用 GPU 张量化动作掩码并行计算
+    
     kl_early_stop: float = 0.02            
     
     use_autoregressive_worker: bool = True  

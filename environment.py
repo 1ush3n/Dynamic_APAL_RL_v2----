@@ -1,14 +1,13 @@
 import gymnasium as gym
 import numpy as np
 import torch
-import torch_geometric.transforms as T
+import math
 from torch_geometric.data import HeteroData
 from gymnasium import spaces
 import sys
 import os
 import pandas as pd
 import heapq
-import networkx as nx 
 import copy
 from typing import Tuple, List, Dict, Optional, Any
 
@@ -190,11 +189,13 @@ class AirLineEnv_Graph(gym.Env):
         # ------------------
         # 2. 工人节点 (Worker Nodes)
         # ------------------
-        # Load full worker pool
-        pool_path = configs.worker_pool_path
-        if not os.path.exists(pool_path):
-             pool_path = os.path.join(os.getcwd(), pool_path)
-             
+        # 使用 pathlib 规范化跨平台绝对路径，避免由于工作目录偏离导致子进程崩溃
+        from pathlib import Path
+        proj_root = Path(__file__).resolve().parent
+        pool_path = proj_root / configs.worker_pool_path
+        if not pool_path.exists():
+            pool_path = Path(configs.worker_pool_path)
+            
         full_worker_df = pd.read_csv(pool_path)
         self.n_w_max = len(full_worker_df)
         self.full_worker_efficiency = full_worker_df['efficiency'].values
@@ -781,9 +782,17 @@ class AirLineEnv_Graph(gym.Env):
         # F. 终局结算 (Final Cleansing)
         done = (len(self.assigned_tasks) == self.num_tasks)
         
+        # 收集物理诊断指标传回主进程，用于 TensorBoard 进行 Reward 分项拆解
+        info = {
+            'makespan_penalty': float(coef_makespan * norm_delta_makespan * configs.reward_scale),
+            'std_penalty': float(coef_std * norm_delta_std * configs.reward_scale)
+        }
+        if not getattr(configs, 'use_dense_progress_reward', False) and is_task_critical:
+            info['critical_bonus'] = float(critical_bonus * configs.reward_scale)
+            
         if getattr(self, 'skip_obs_building', False):
-            return None, reward, done, {}
-        return self._get_observation(), reward, done, {}
+            return None, reward, done, info
+        return self._get_observation(), reward, done, info
 
     def _advance_time(self):
         """
@@ -929,9 +938,9 @@ class AirLineEnv_Graph(gym.Env):
         task_x[:, 1:5] = 0.0 # reset status
         task_x[torch.arange(self.num_tasks), self.task_status + 1] = 1.0 # set status (offset by 1 to skip duration)
         
-        # [Dynamic Events] 物料延迟到达特征写入第 [17] 维 (wait_time / mean_task_time)
+        # [Dynamic Events] 物料延迟到达特征写入第 [17] 维 (wait_time / mean_task_time)，使用对数归一化
         wait_times_t = np.maximum(0, self.task_material_ready - self.current_time)
-        task_x[:, 17] = torch.tensor(wait_times_t, dtype=torch.float) / self.mean_task_time
+        task_x[:, 17] = torch.log1p(torch.tensor(wait_times_t, dtype=torch.float) / self.mean_task_time)
         
         data['task'].x = task_x
         
@@ -939,10 +948,10 @@ class AirLineEnv_Graph(gym.Env):
         worker_x = self.base_worker_x.clone()
         
         # [Feature Upgrade: 连续时间特征支撑排队决策]
-        # 计算工人的预估等待时间: max(0, worker_free_time - current_time) / self.mean_task_time
+        # 计算工人的预估等待时间: max(0, worker_free_time - current_time) / self.mean_task_time，使用对数归一化
         wait_times_w = np.maximum(0, self.worker_free_time - self.current_time)
         # Efficiency(0), Skills(1~10), ProjectedWait(11)
-        worker_x[:, 11] = torch.tensor(wait_times_w, dtype=torch.float) / self.mean_task_time
+        worker_x[:, 11] = torch.log1p(torch.tensor(wait_times_w, dtype=torch.float) / self.mean_task_time)
         
         is_free_bool = (self.worker_free_time <= self.current_time)
         worker_x[:, 12] = torch.tensor(is_free_bool, dtype=torch.float)
@@ -974,8 +983,7 @@ class AirLineEnv_Graph(gym.Env):
         max_slots = getattr(configs, 'max_slots_per_station', 3)
         station_x[:, 7] = torch.tensor(self.station_available_slots, dtype=torch.float) / max_slots
         
-        # [Feature Upgrade: 连续时间特征支撑排队决策]
-        # 计算站位槽位释放时间
+        # 计算站位槽位释放时间，使用对数归一化
         for s in range(self.num_stations):
             heap = self.station_task_finish_times[s]
             allowed_slots = self.station_available_slots[s]
@@ -983,7 +991,7 @@ class AirLineEnv_Graph(gym.Env):
                 wait_time_s = max(0, heap[0] - self.current_time)
             else:
                 wait_time_s = 0.0
-            station_x[s, 4] = wait_time_s / self.mean_task_time
+            station_x[s, 4] = math.log1p(wait_time_s / self.mean_task_time)
             
         # [Feature Upgrade] Macro Strategic Features for Path Planning
         global_mobile_count = np.sum(self.worker_locks == 0)
@@ -1065,19 +1073,19 @@ class AirLineEnv_Graph(gym.Env):
         task_x[:, 1:5] = 0.0
         task_x[torch.arange(ctx['num_tasks']), snapshot['task_status'] + 1] = 1.0
         
-        # [Dynamic Events] 重建第 17 维物料准备特征
+        # [Dynamic Events] 重建第 17 维物料准备特征，使用对数归一化
         snap_mat = snapshot.get('task_material_ready', np.zeros(ctx['num_tasks']))
         wait_times_t = np.maximum(0, snap_mat - snapshot['current_time'])
-        task_x[:, 17] = torch.tensor(wait_times_t, dtype=torch.float) / ctx['mean_task_time']
+        task_x[:, 17] = torch.log1p(torch.tensor(wait_times_t, dtype=torch.float) / ctx['mean_task_time'])
         
         data['task'].x = task_x
         
         snap_num_workers = len(snapshot['worker_free_time'])
         worker_x = snapshot['base_worker_x'].clone()
         
-        # [Feature Upgrade: Wait time rebuild]
+        # [Feature Upgrade: Wait time rebuild]，使用对数归一化
         wait_times_w = np.maximum(0, snapshot['worker_free_time'] - snapshot['current_time'])
-        worker_x[:, 11] = torch.tensor(wait_times_w, dtype=torch.float) / ctx['mean_task_time']
+        worker_x[:, 11] = torch.log1p(torch.tensor(wait_times_w, dtype=torch.float) / ctx['mean_task_time'])
         
         is_free_bool = (snapshot['worker_free_time'] <= snapshot['current_time'])
         worker_x[:, 12] = torch.tensor(is_free_bool, dtype=torch.float)
@@ -1111,6 +1119,13 @@ class AirLineEnv_Graph(gym.Env):
         station_x = ctx['base_station_x'].clone()
         station_x[:, 0] = torch.tensor(snapshot['station_loads'], dtype=torch.float) / max(1.0, ctx['ideal_station_load'])
         
+        # 重建 Relative Load Competition 特征 (station_x[:, 5] 和 [:, 6])
+        snap_loads = snapshot['station_loads']
+        sum_loads = np.sum(snap_loads)
+        max_load = np.max(snap_loads)
+        station_x[:, 5] = torch.tensor(snap_loads / (sum_loads + 1e-6), dtype=torch.float)
+        station_x[:, 6] = torch.tensor(snap_loads / (max_load + 1e-6), dtype=torch.float)
+        
         # [Dynamic Events] 重建第 7 维槽位占用率与释放时间计算逻辑
         max_slots = getattr(configs, 'max_slots_per_station', 3)
         snap_slots = snapshot.get('station_available_slots', np.full(self.num_stations, max_slots))
@@ -1119,12 +1134,29 @@ class AirLineEnv_Graph(gym.Env):
         global_mobile_count = np.sum(snap_locks == 0)
         station_x[:, 2] = float(global_mobile_count) / snap_num_workers
         
+        # 重建站位槽位释放时间特征 (station_x[s, 4])
+        station_finish_lists = [[] for _ in range(self.num_stations)]
+        for t_id, s_id, team, start_t, finish_t in snapshot['assigned_tasks']:
+            if s_id != -1 and finish_t > snapshot['current_time']:
+                station_finish_lists[s_id].append(finish_t)
+                
+
         for s in range(self.num_stations):
             bound_count = np.sum(snap_locks == s + 1)
             station_x[s, 1] = float(bound_count) / snap_num_workers
             
             free_and_bound = np.sum((snap_locks == s + 1) & is_free_bool)
             station_x[s, 3] = float(free_and_bound) / snap_num_workers
+            
+            # 计算槽位释放时间并应用对数归一化
+            lst = station_finish_lists[s]
+            lst.sort()
+            allowed_slots = snap_slots[s]
+            if len(lst) >= allowed_slots:
+                wait_time_s = max(0.0, lst[0] - snapshot['current_time'])
+            else:
+                wait_time_s = 0.0
+            station_x[s, 4] = math.log1p(wait_time_s / ctx['mean_task_time'])
             
         data['station'].x = station_x
         

@@ -1,3 +1,4 @@
+# Cache flush stamp: 2026-05-23_14-55
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -6,6 +7,7 @@ from torch_geometric.data import Batch
 from torch_geometric.loader import DataLoader
 import math
 import copy
+import numpy as np
 from typing import Tuple, List, Dict, Optional, Any
 from torch_geometric.data import HeteroData
 from configs import configs
@@ -22,6 +24,9 @@ class PPOAgent:
     def __init__(self, model, lr, gamma, k_epochs, eps_clip, device, batch_size=4, total_timesteps=0):
         self.policy = model.to(device)
         
+        from utils.gpu_graph_manager import GPUBatchGraphManager
+        self.gpu_graph_manager = GPUBatchGraphManager(device)
+        
         self.use_schedule_free = getattr(configs, 'use_schedule_free', False)
         
         # [SF Enhancement] 若未安装 schedulefree 库，强行降级为普通 AdamW 优化模式，防止后续发生 train()/eval() 调用崩溃
@@ -29,11 +34,6 @@ class PPOAgent:
             print("WARNING: ScheduleFree is requested but the 'schedulefree' package is not installed. Falling back to default AdamW.")
             self.use_schedule_free = False
         
-        # [SF Enhancement] 自动覆盖 EMA 防止控制权冲突与冗余计算
-        if self.use_schedule_free:
-            configs.use_ema = False
-            print("INFO: ScheduleFree 优化器已开启，自动禁用传统的 EMA 同步机制。")
-            
         if self.use_schedule_free and AdamWScheduleFree is not None:
             # [SF Enhancement] 动态调整预热期，设定为总更新步数的 5% (最小 100)
             warmup = getattr(configs, 'sf_warmup_steps', max(100, int(max(1, total_timesteps) * 0.05)))
@@ -43,8 +43,11 @@ class PPOAgent:
             
         self.use_ema = getattr(configs, 'use_ema', False)
         self.ema_decay = getattr(configs, 'ema_decay', 0.995)
+        
+        # [SF Enhancement] 自动覆盖 EMA 防止控制权冲突与冗余计算
         if self.use_schedule_free and self.use_ema:
-            print("WARNING: EMA and ScheduleFree are both enabled. This runs the risk of instability.")
+            print("INFO: ScheduleFree 优化器已开启，自动从实例级禁用传统的 EMA 同步机制。")
+            self.use_ema = False
             
         if self.use_ema:
             self.ema_policy = copy.deepcopy(self.policy).to(device)
@@ -623,38 +626,45 @@ class PPOAgent:
         b_team = torch.tensor(team_list, dtype=torch.long)
         
         # Attach targets to Data objects for Batching
-        rebuilt_states = []
-        if env is not None:
-             for snap in memory.states:
-                 rebuilt_states.append(env.rebuild_state_from_snapshot(snap))
-        else:
-             rebuilt_states = memory.states
-             
-        for i, state in enumerate(rebuilt_states):
-            state.y_task = b_task[i].unsqueeze(0)
-            state.y_station = b_station[i].unsqueeze(0)
-            state.y_team = b_team[i].unsqueeze(0) 
-            state.y_logprob = old_logprobs[i].unsqueeze(0)
-            state.y_reward = rewards[i].unsqueeze(0)
-            state.y_advantage = advantages[i].unsqueeze(0)
-            
-            # [Added] Load original state values for PPO Value Clipping
-            if len(memory.values) > i:
-                 state.y_value = torch.tensor([memory.values[i]], dtype=torch.float32)
-            
-            if i < len(memory.masks):
-                t_mask, s_mask, w_mask = memory.masks[i]
-                state.y_task_mask = t_mask
-                state.y_station_mask = s_mask
-                state.y_worker_mask = w_mask
+        enable_gpu_batch = getattr(configs, 'enable_gpu_batch_rebuild', False) and env is not None
+        N_samples = len(memory.states)
         
-        import os
-        num_workers = 0 if os.name == 'nt' else 4
-        loader = DataLoader(rebuilt_states, batch_size=self.batch_size, shuffle=True, num_workers=num_workers, pin_memory=True)
+        if not enable_gpu_batch:
+            rebuilt_states = []
+            if env is not None:
+                for snap in memory.states:
+                    rebuilt_states.append(env.rebuild_state_from_snapshot(snap))
+            else:
+                rebuilt_states = memory.states
+                
+            for i, state in enumerate(rebuilt_states):
+                state.y_task = b_task[i].unsqueeze(0)
+                state.y_station = b_station[i].unsqueeze(0)
+                state.y_team = b_team[i].unsqueeze(0) 
+                state.y_logprob = old_logprobs[i].unsqueeze(0)
+                state.y_reward = rewards[i].unsqueeze(0)
+                state.y_advantage = advantages[i].unsqueeze(0)
+                
+                # [Added] Load original state values for PPO Value Clipping
+                if len(memory.values) > i:
+                    state.y_value = torch.tensor([memory.values[i]], dtype=torch.float32)
+                
+                if i < len(memory.masks):
+                    t_mask, s_mask, w_mask = memory.masks[i]
+                    state.y_task_mask = t_mask
+                    state.y_station_mask = s_mask
+                    state.y_worker_mask = w_mask
+            
+            import os
+            num_workers = 0 if os.name == 'nt' else 4
+            loader = DataLoader(rebuilt_states, batch_size=self.batch_size, shuffle=True, num_workers=num_workers, pin_memory=True)
+            num_batches = len(loader)
+            print(f"PPO Update: BatchSize={self.batch_size}, Total Batches={num_batches} (CPU DataLoader)")
+        else:
+            num_batches = (N_samples + self.batch_size - 1) // self.batch_size
+            print(f"PPO Update: BatchSize={self.batch_size}, Total Batches={num_batches} (GPU In-place Rebuild)")
         
         # 3. PPO Optimization Loop
-        print(f"PPO Update: BatchSize={self.batch_size}, Total Batches={len(loader)}")
-        
         avg_loss = 0
         avg_policy_loss = 0
         avg_value_loss = 0
@@ -665,6 +675,13 @@ class PPOAgent:
         update_counts = 0
         approx_kls = []
         explained_vars = []
+        
+        # 收集 batch 级 Critic 预测偏差与优势分布
+        batch_pred_vals = []
+        batch_target_rets = []
+        batch_abs_errors = []
+        batch_adv_means = []
+        batch_adv_stds = []
         
         if self.use_schedule_free:
              self.optimizer.train()
@@ -677,8 +694,65 @@ class PPOAgent:
         kl_exceeded_count = 0
         for i_epoch in range(self.k_epochs):
             epoch_kls = []
-            for step_idx, batch in enumerate(loader):
-                batch = batch.to(self.device)
+            
+            if enable_gpu_batch:
+                shuffled_indices = np.random.permutation(N_samples)
+                step_items = range(num_batches)
+            else:
+                step_items = loader
+                
+            for step_idx, item in enumerate(step_items):
+                if enable_gpu_batch:
+                    start_idx = item * self.batch_size
+                    end_idx = min(start_idx + self.batch_size, N_samples)
+                    batch_idx = shuffled_indices[start_idx:end_idx]
+                    snapshots_batch = [memory.states[idx] for idx in batch_idx]
+                    
+                    dataset_ids = [snap.get('dataset_idx', 0) for snap in snapshots_batch]
+                    worker_lens = [len(snap['worker_free_time']) for snap in snapshots_batch]
+                    if len(set(dataset_ids)) > 1 or len(set(worker_lens)) > 1:
+                        # 兜底退回
+                        batch_data_list = []
+                        for idx in batch_idx:
+                            snap = memory.states[idx]
+                            state = env.rebuild_state_from_snapshot(snap)
+                            state.y_task = b_task[idx].unsqueeze(0)
+                            state.y_station = b_station[idx].unsqueeze(0)
+                            state.y_team = b_team[idx].unsqueeze(0)
+                            state.y_logprob = old_logprobs[idx].unsqueeze(0)
+                            state.y_reward = rewards[idx].unsqueeze(0)
+                            state.y_advantage = advantages[idx].unsqueeze(0)
+                            if len(memory.values) > idx:
+                                state.y_value = torch.tensor([memory.values[idx]], dtype=torch.float32)
+                            if idx < len(memory.masks):
+                                t_mask, s_mask, w_mask = memory.masks[idx]
+                                state.y_task_mask = t_mask
+                                state.y_station_mask = s_mask
+                                state.y_worker_mask = w_mask
+                            batch_data_list.append(state)
+                        batch = Batch.from_data_list(batch_data_list).to(self.device)
+                    else:
+                        # GPU 原地覆写
+                        batch = self.gpu_graph_manager.batched_rebuild_on_gpu(snapshots_batch, env)
+                        
+                        # 直接在 GPU 上进行 Tensor 绑定
+                        batch.y_task = b_task[batch_idx].to(self.device)
+                        batch.y_station = b_station[batch_idx].to(self.device)
+                        batch.y_team = b_team[batch_idx].to(self.device)
+                        batch.y_logprob = old_logprobs[batch_idx].to(self.device)
+                        batch.y_reward = rewards[batch_idx].to(self.device)
+                        batch.y_advantage = advantages[batch_idx].to(self.device)
+                        
+                        if len(memory.values) > 0:
+                            b_vals = [memory.values[idx] for idx in batch_idx]
+                            batch.y_value = torch.tensor(b_vals, dtype=torch.float32, device=self.device)
+                            
+                        b_masks = [memory.masks[idx] for idx in batch_idx]
+                        batch.y_task_mask = torch.cat([m[0] for m in b_masks], dim=0).to(self.device)
+                        batch.y_station_mask = torch.cat([m[1] for m in b_masks], dim=0).to(self.device)
+                        batch.y_worker_mask = torch.cat([m[2] for m in b_masks], dim=0).to(self.device)
+                else:
+                    batch = item.to(self.device)
                 
                 with torch.amp.autocast(device_type='cuda'):
                     # 当前策略的前向传播
@@ -851,8 +925,31 @@ class PPOAgent:
                     
                     c_pol = configs.c_policy
                     
-                    value_loss = c_val * F.smooth_l1_loss(state_values, b_reward, beta=5.0)
-                    entropy_loss = -c_ent * entropy.mean()
+                    # 使用标准均方误差（MSE Loss），确保充足梯度拟合，消灭 Value Loss 滞后性
+                    value_loss = c_val * F.mse_loss(state_values, b_reward)
+                    
+                    # 动态获取当前 batch 中各决策分支的最大动作维度以进行熵归一化
+                    max_task_dim = float(task_logits.size(-1))
+                    max_station_dim = float(station_logits.size(-1))
+                    max_worker_dim = float(worker_x.size(1))
+                    
+                    # 对各分支的熵分别在各自最大动作维度下采用对数尺度进行 [0, 1] 归一化
+                    norm_task_entropy = task_entropy / math.log(max(2.0, max_task_dim))
+                    norm_station_entropy = station_entropy / math.log(max(2.0, max_station_dim))
+                    # 团队工人的最大熵以选择 2 个工人为基底算作 2.0 倍的最大工人维数对数
+                    norm_team_entropy = team_entropy / (math.log(max(2.0, max_worker_dim)) * 2.0)
+                    
+                    # 设立分支解耦系数以独立控制和平衡各分支探索力度
+                    c_ent_task = 1.0
+                    c_ent_station = 1.5
+                    c_ent_team = 0.5
+                    
+                    avg_normalized_entropy = (
+                        c_ent_task * norm_task_entropy.mean() +
+                        c_ent_station * norm_station_entropy.mean() +
+                        c_ent_team * norm_team_entropy.mean()
+                    )
+                    entropy_loss = -c_ent * avg_normalized_entropy
                     
                     loss = c_pol * policy_loss + value_loss + entropy_loss
                     
@@ -865,7 +962,7 @@ class PPOAgent:
                 # Scaled Backprop
                 self.scaler.scale(loss).backward()
                 
-                if ((step_idx + 1) % self.accumulation_steps == 0) or (step_idx + 1 == len(loader)):
+                if ((step_idx + 1) % self.accumulation_steps == 0) or (step_idx + 1 == num_batches):
                     self.scaler.unscale_(self.optimizer)
                     
                     # 独立参数梯度裁剪
@@ -885,12 +982,20 @@ class PPOAgent:
                 # Log Stats (记录原始未缩放的 loss 用于诊断)
                 avg_loss += (loss.item() / max(1e-8, loss_scale)) * self.accumulation_steps
                 avg_policy_loss += policy_loss.item()
-                avg_value_loss += F.smooth_l1_loss(state_values, b_reward, beta=5.0).item()
+                avg_value_loss += F.mse_loss(state_values, b_reward).item()
                 avg_entropy_loss += entropy.mean().item()
                 avg_task_entropy += task_entropy.mean().item()
                 avg_station_entropy += station_entropy.mean().item()
                 avg_team_entropy += team_entropy.mean().item()
                 total_batches_diagnosed += 1
+                
+                # 记录 batch 级的预测偏差与优势分布，辅助细化 TensorBoard 诊断
+                with torch.no_grad():
+                    batch_pred_vals.append(state_values.mean().item())
+                    batch_target_rets.append(b_reward.mean().item())
+                    batch_abs_errors.append(torch.abs(state_values - b_reward).mean().item())
+                    batch_adv_means.append(b_adv.mean().item())
+                    batch_adv_stds.append(b_adv.std().item())
             
             # 尽早触发 early stopping，防止退化
             # 计算当前 epoch 的平均 KL
@@ -921,6 +1026,12 @@ class PPOAgent:
                 
         mean_exp_var = sum(explained_vars) / len(explained_vars) if explained_vars else 0.0
         
+        mean_pred_val = sum(batch_pred_vals) / len(batch_pred_vals) if batch_pred_vals else 0.0
+        mean_target_ret = sum(batch_target_rets) / len(batch_target_rets) if batch_target_rets else 0.0
+        mean_abs_err = sum(batch_abs_errors) / len(batch_abs_errors) if batch_abs_errors else 0.0
+        mean_adv = sum(batch_adv_means) / len(batch_adv_means) if batch_adv_means else 0.0
+        std_adv = sum(batch_adv_stds) / len(batch_adv_stds) if batch_adv_stds else 0.0
+        
         metrics = {
             'Loss/Total': avg_loss / total_batches_diagnosed if total_batches_diagnosed > 0 else 0,
             'Loss/Policy': avg_policy_loss / total_batches_diagnosed if total_batches_diagnosed > 0 else 0,
@@ -930,6 +1041,11 @@ class PPOAgent:
             'Entropy/Station': avg_station_entropy / total_batches_diagnosed if total_batches_diagnosed > 0 else 0,
             'Entropy/WorkerTeam': avg_team_entropy / total_batches_diagnosed if total_batches_diagnosed > 0 else 0,
             'Critic/Explained_Variance': mean_exp_var,
+            'Critic/Value_Predictions_Mean': mean_pred_val,
+            'Critic/Target_Returns_Mean': mean_target_ret,
+            'Critic/Absolute_Error_Mean': mean_abs_err,
+            'Critic/Advantage_Mean': mean_adv,
+            'Critic/Advantage_Std': std_adv,
             'Policy/ApproxKL': mean_kl,
             'Policy/Meltdown_Count': kl_exceeded_count,
             'Train/LearningRate': self.optimizer.param_groups[0]['lr']

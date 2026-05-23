@@ -4,24 +4,22 @@ import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 from torch_geometric.data import HeteroData
 from torch_geometric.nn import HeteroConv, GATv2Conv, Linear, global_mean_pool, global_max_pool
+from configs import configs
 
 # ---------------------------------------------------------------------------
 # 辅助函数: 动态获取激活函数 (防止 ReLU 死亡)
 # ---------------------------------------------------------------------------
 def get_activation():
-    from configs import configs
     if getattr(configs, 'use_leaky_relu', True):
         return nn.LeakyReLU(0.1)
     return nn.ReLU()
 
 def apply_activation(x):
-    from configs import configs
     if getattr(configs, 'use_leaky_relu', True):
         return F.leaky_relu(x, negative_slope=0.1)
     return F.relu(x)
 
 def get_layer_norm(dim):
-    from configs import configs
     if getattr(configs, 'use_layer_norm', True):
         return nn.LayerNorm(dim)
     return nn.Identity()
