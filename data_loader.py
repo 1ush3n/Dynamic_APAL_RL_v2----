@@ -142,35 +142,62 @@ def load_data(file_path):
         for t_id in t_ids:
             edges.append((s_id, t_id))
             
-    # Rule B: Tasks -> Next Sub (当前子组的任务完成后，指向下一个子组)
-    # Rule C: Last Sub Tasks -> Next Root (当前根节点的最后一个子组完成后，指向下一个根节点)
+    # =====================================================================
+    # Rule B & C: 基于 Sub 显式紧前关系构建工序流转边
+    # =====================================================================
+    # Sub 行同样拥有 "紧前工序AO号" 字段（例如 A-5 的紧前为 "A-4,A-3"），
+    # 意味着 A-3 和 A-4 的任务可以并行推进，A-5 必须等二者都完成后才能开始。
+    # 算法：
+    #   1. 解析所有 Sub 的紧前字段，构建 Sub 后继映射表
+    #   2. 每个 Sub 中的 Task 流向该 Sub 的所有后继 Sub
+    #   3. 终端子组（无 Sub 后继）的 Task 流向下一个 Root
+    # =====================================================================
     
+    # Step 1: 构建 Sub 显式后继映射
+    all_sub_ids = set(tasks_in_sub.keys())
+    sub_successors = {s: [] for s in all_sub_ids}
+    
+    for idx, row in df.iterrows():
+        succ_id = row['internal_id']
+        if succ_id not in all_sub_ids:
+            continue
+        preds_str = str(row.get('predecessors', ''))
+        if pd.isna(preds_str) or preds_str.lower() in ['nan', 'none', '', '0']:
+            continue
+        preds_list = preds_str.replace('，', ',').replace(';', ',').split(',')
+        for p_str in preds_list:
+            p_str = p_str.strip()
+            if p_str.endswith('.0'): p_str = p_str[:-2]
+            if p_str and p_str in id_map:
+                pred_id = id_map[p_str]
+                if pred_id in sub_successors and succ_id not in sub_successors[pred_id]:
+                    sub_successors[pred_id].append(succ_id)
+    
+    # Step 2: 对每个 Root 按显式 Sub 紧前关系构建边
     for r_idx, r_id in enumerate(root_groups):
         subs = sub_groups_in_root.get(r_id, [])
-        for s_idx, s_id in enumerate(subs):
+        for s_id in subs:
             t_ids = tasks_in_sub.get(s_id, [])
+            successors = sub_successors.get(s_id, [])
             
-            target_node = None
-            
-            if s_idx < len(subs) - 1:
-                # 指向同一个 Root 下的下一个 Sub
-                target_node = subs[s_idx + 1]
+            if successors:
+                # Sub 有显式 Sub 后继 → Task 并行流向所有后继 Sub
+                if not t_ids:
+                    for succ_id in successors:
+                        edges.append((s_id, succ_id))
+                else:
+                    for t_id in t_ids:
+                        for succ_id in successors:
+                            edges.append((t_id, succ_id))
             else:
-                # 已经是最后一个 Sub，指向下一个 Root
+                # 无显式 Sub 后继 → 终端子组，流向下一 Root
                 if r_idx < len(root_groups) - 1:
                     target_node = root_groups[r_idx + 1]
-                else:
-                    # 整个图的终点
-                    pass
-            
-            if target_node is not None:
-                if not t_ids:
-                     # 如果该 Sub 是空的 (仅作为 Milestone)，直接连 Sub -> Target
-                     edges.append((s_id, target_node))
-                else:
-                    # 将该 Sub 下的所有 Task 连向 Target
-                    for t_id in t_ids:
-                        edges.append((t_id, target_node))
+                    if not t_ids:
+                        edges.append((s_id, target_node))
+                    else:
+                        for t_id in t_ids:
+                            edges.append((t_id, target_node))
 
     # Pass 3: 显式紧前工序 (Rule D)
     for idx, row in df.iterrows():
