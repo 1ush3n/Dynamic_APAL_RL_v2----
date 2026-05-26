@@ -42,7 +42,7 @@ def check(condition, name):
 
 def test_worker_pool_random_sampling():
     print("\n--- test_worker_pool_random_sampling ---")
-    DATA = os.path.join(ROOT_DIR, "data", "290.csv")
+    DATA = os.path.join(ROOT_DIR, "data", "283.csv")
     configs.n_w = 80
     configs.n_w_min = 40
     configs.n_m = 5
@@ -63,7 +63,7 @@ def test_worker_pool_random_sampling():
 
 def test_duration_randomization():
     print("\n--- test_duration_randomization ---")
-    DATA = os.path.join(ROOT_DIR, "data", "290.csv")
+    DATA = os.path.join(ROOT_DIR, "data", "283.csv")
     configs.n_w = 40
     configs.n_m = 5
     configs.dur_random_range = 0.3
@@ -94,8 +94,8 @@ def test_multi_dataset_switching():
     configs.n_w = 40
     configs.n_m = 5
 
-    env = AirLineEnv_Graph(data_path_or_dir=os.path.join(ROOT_DIR, "data", "290.csv"), seed=42)
-    env._load_and_build_context(os.path.join(ROOT_DIR, "data", "715.csv"))
+    env = AirLineEnv_Graph(data_path_or_dir=os.path.join(ROOT_DIR, "data", "283.csv"), seed=42)
+    env._load_and_build_context(os.path.join(ROOT_DIR, "data", "680.csv"))
     check(len(env.dataset_pool) >= 2, f"Dataset pool has >= 2 entries (got {len(env.dataset_pool)})")
 
     n_tasks_first = env.num_tasks
@@ -145,7 +145,7 @@ def test_config_deepcopy_independence():
 
 def test_eval_stability():
     print("\n--- test_eval_stability ---")
-    DATA = os.path.join(ROOT_DIR, "data", "290.csv")
+    DATA = os.path.join(ROOT_DIR, "data", "283.csv")
     configs.n_w = 40
     configs.n_m = 5
 
@@ -164,7 +164,7 @@ def test_eval_stability():
 
 def test_curriculum_learning():
     print("\n--- test_curriculum_learning ---")
-    DATA = os.path.join(ROOT_DIR, "data", "290.csv")
+    DATA = os.path.join(ROOT_DIR, "data", "283.csv")
     configs.n_w = 40
     configs.n_m = 5
 
@@ -184,7 +184,7 @@ def test_curriculum_learning():
 
 def test_multiple_resets_vary():
     print("\n--- test_multiple_resets_vary ---")
-    DATA = os.path.join(ROOT_DIR, "data", "290.csv")
+    DATA = os.path.join(ROOT_DIR, "data", "283.csv")
     configs.n_w = 40
     configs.n_m = 5
     configs.enable_dynamic_events = False

@@ -16,11 +16,11 @@ from core.action_masker import ActionMasker
 from environment import AirLineEnv_Graph
 from configs import configs
 
-DATA_PATH = os.path.join(ROOT_DIR, "data", "290.csv")
+DATA_PATH = os.path.join(ROOT_DIR, "data", "283.csv")
 
 def setup_module(module):
     """全局初始化配置，确保基准图存在"""
-    assert os.path.exists(DATA_PATH), f"Base dataset 290.csv not found at {DATA_PATH}"
+    assert os.path.exists(DATA_PATH), f"Base dataset 283.csv not found at {DATA_PATH}"
 
 
 def test_station_breakdown_and_recovery():

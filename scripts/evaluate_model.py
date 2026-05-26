@@ -2,11 +2,12 @@ import torch
 import numpy as np
 import argparse
 import sys
-import os
 import pandas as pd
+from pathlib import Path
 
 # 确保能找到根目录下的模块
-sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PROJECT_ROOT))
 
 from environment import AirLineEnv_Graph
 from models.hb_gat_pn import HBGATPN
@@ -15,6 +16,11 @@ from configs import configs
 from utils.visualization import plot_gantt
 from train import evaluate_model
 
+def resolve_project_path(path_like):
+    path = Path(path_like)
+    return path if path.is_absolute() else PROJECT_ROOT / path
+
+
 def main(args):
     """
     统一的模型评估与零样本泛化测试脚本
@@ -22,11 +28,9 @@ def main(args):
     print("--- 开始模型评估与泛化测试 ---")
     
     # 1. 确定数据路径 (支持评估默认路径或零样本泛化路径)
-    data_path = args.test_data if args.test_data else configs.data_file_path
-    if not os.path.isabs(data_path):
-        data_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), data_path)
+    data_path = resolve_project_path(args.test_data if args.test_data else configs.data_file_path)
     
-    if not os.path.exists(data_path):
+    if not data_path.exists():
         print(f"错误: 找不到数据文件 {data_path}")
         return
         
@@ -41,11 +45,9 @@ def main(args):
     model = HBGATPN(configs).to(device)
     
     # 解析相对路径到根目录
-    checkpoint_path = args.model_path
-    if not os.path.isabs(checkpoint_path):
-        checkpoint_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), checkpoint_path)
+    checkpoint_path = resolve_project_path(args.model_path)
         
-    if not os.path.exists(checkpoint_path):
+    if not checkpoint_path.exists():
         print(f"错误: 找不到模型文件 {checkpoint_path}")
         return
 
@@ -76,10 +78,10 @@ def main(args):
     print(f"平均 Reward: {eval_reward:.4f}")
     
     # 4. 导出结果 (收拢到 results/ 目录)
-    results_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "results")
-    os.makedirs(results_dir, exist_ok=True)
+    results_dir = PROJECT_ROOT / "results"
+    results_dir.mkdir(parents=True, exist_ok=True)
     
-    dataset_name = os.path.basename(data_path).replace(".csv", "")
+    dataset_name = data_path.stem
     prefix = f"eval_{dataset_name}"
     
     if best_sch and len(best_sch) > 0:
@@ -95,11 +97,11 @@ def main(args):
             })
         
         df_res = pd.DataFrame(tasks_data)
-        csv_path = os.path.join(results_dir, f"{prefix}_schedule.csv")
+        csv_path = results_dir / f"{prefix}_schedule.csv"
         df_res.to_csv(csv_path, index=False)
         print(f"详细排程表已保存至: {csv_path}")
         
-        png_path = os.path.join(results_dir, f"{prefix}_gantt.png")
+        png_path = results_dir / f"{prefix}_gantt.png"
         plot_gantt(best_sch, png_path)
         print(f"甘特图已保存至: {png_path}")
     else:

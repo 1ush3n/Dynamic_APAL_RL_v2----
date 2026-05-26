@@ -11,6 +11,7 @@ import sys
 import io
 import traceback
 import argparse
+from pathlib import Path
 
 if sys.platform == 'win32':
     # 强制将标准输出重定向为 UTF-8，防止 Windows 终端在输出 Emoji 时崩溃
@@ -25,22 +26,24 @@ from torch.utils.tensorboard import SummaryWriter
 from datetime import datetime
 
 # 添加项目根目录到路径
-# (Removed hardcoded sys.path.append to comply with standard project struct)
 
 from environment import AirLineEnv_Graph
 from models.hb_gat_pn import HBGATPN
 from ppo_agent import PPOAgent
-import ppo_agent
-print("=" * 80)
-print(f"🔍 [DEBUG] ppo_agent loaded from: {ppo_agent.__file__}")
-print(f"🔍 [DEBUG] PPOAgent methods: {[m for m in dir(PPOAgent) if not m.startswith('_')]}")
-print("=" * 80)
 from configs import configs
 import pandas as pd
 from baselines.heuristic.baseline_ga import GeneticAlgorithmScheduler
 from utils.visualization import plot_gantt
 import random
 from utils.vector_env import VectorEnv, EnvCreator
+
+PROJECT_ROOT = Path(__file__).resolve().parent
+
+
+def resolve_workspace_path(path_like, base_dir: Path = PROJECT_ROOT) -> Path:
+    """将配置中的路径解析为跨平台绝对路径；绝对路径保持不变。"""
+    path = Path(path_like)
+    return path if path.is_absolute() else base_dir / path
 
 # 设置全局随机种子
 def set_seed(seed=42):
@@ -64,6 +67,7 @@ class Memory:
         self.logprobs = []
         self.rewards = []
         self.is_terminals = []
+        self.is_truncated = []
         self.masks = [] # (task_mask, station_mask, worker_mask)
         self.values = [] # (state_value)
     
@@ -73,6 +77,7 @@ class Memory:
         del self.logprobs[:]
         del self.rewards[:]
         del self.is_terminals[:]
+        del self.is_truncated[:]
         del self.masks[:]
         del self.values[:]
         
@@ -81,6 +86,18 @@ class Memory:
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
+
+
+def refresh_env_observation(env):
+    """
+    在离散事件等待推进后重建当前观测，避免使用旧时刻的图状态。
+    支持真实环境和 VectorEnv 的 EnvProxy。
+    """
+    if hasattr(env, "_get_observation"):
+        return env._get_observation()
+    if hasattr(env, "rebuild_state_from_snapshot") and hasattr(env, "get_state_snapshot"):
+        return env.rebuild_state_from_snapshot(env.get_state_snapshot())
+    raise TypeError(f"无法从环境类型 {type(env)!r} 刷新观测。")
 
 # ---------------------------------------------------------------------------
 # 评估函数
@@ -170,6 +187,7 @@ def evaluate_model(env, agent, num_runs=1, temperature=None, writer=None, curren
                 task_mask, station_mask, worker_mask = env.get_masks()
                 if task_mask.all():
                     if env.try_wait_for_resources():
+                         state = refresh_env_observation(env)
                          continue
                     done = True
                     break
@@ -296,25 +314,22 @@ def train(args):
         set_seed(seed_cfg)
         
         # 1. 初始化环境
-        data_path = str(configs.data_file_path) if configs.data_file_path else "3000.csv"
-        # 转换为绝对路径以防万一
-        if not os.path.exists(data_path) and os.path.exists(os.path.join(os.getcwd(), data_path)):
-             data_path = os.path.join(os.getcwd(), data_path)
+        data_path = resolve_workspace_path(configs.data_file_path if configs.data_file_path else Path("data") / "3182.csv")
              
         # [Dataset Pool] 训练环境：直接投喂整个多图混合训练集目录
-        train_dir = getattr(configs, 'train_data_path_or_dir', data_path)
+        train_dir = resolve_workspace_path(getattr(configs, 'train_data_path_or_dir', data_path))
         print(f"训练图纸池 (Dataset Pool): {train_dir}")
         
         num_envs = getattr(configs, 'num_envs', 4) # DPPO 并行数量
         print(f"初始化 DPPO 向量化环境，并行数量: {num_envs}")
         from utils.vector_env import EnvCreator
-        make_env = EnvCreator(train_dir, seed_offset=42)
+        make_env = EnvCreator(str(train_dir), seed_offset=42)
         vec_env = VectorEnv(make_env, num_envs=num_envs)
         env = vec_env.envs[0] # 保留一个env引用用于 fallback 和 属性查询
         
         # [Validation] 验证环境：绑定单一的稳定基准图，防止评估基准浮动
         print(f"基准评估图 (Eval Graph): {data_path}")
-        eval_env = AirLineEnv_Graph(data_path_or_dir=data_path, seed=2026)
+        eval_env = AirLineEnv_Graph(data_path_or_dir=str(data_path), seed=2026)
         print("环境初始化完成.")
         
         # 2. 初始化设备与模型
@@ -359,11 +374,11 @@ def train(args):
         
         # 3. 断点续训 (Resume Training)
         start_episode = 1
-        model_dir = "checkpoints"
-        os.makedirs(model_dir, exist_ok=True)
-        checkpoint_path = os.path.join(model_dir, "latest_checkpoint.pth")
+        model_dir = resolve_workspace_path("checkpoints")
+        model_dir.mkdir(parents=True, exist_ok=True)
+        checkpoint_path = model_dir / "latest_checkpoint.pth"
         
-        if args.resume and os.path.exists(checkpoint_path):
+        if args.resume and checkpoint_path.exists():
             print(f"正在从 {checkpoint_path} 恢复训练...")
             try:
                 checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
@@ -401,14 +416,14 @@ def train(args):
         
         # 最佳模型记录
         best_makespan = float('inf')
-        best_model_dir = os.path.join(model_dir, "bestmodel")
-        os.makedirs(best_model_dir, exist_ok=True)
-        best_model_path = os.path.join(best_model_dir, "best_model.pth")
+        best_model_dir = model_dir / "bestmodel"
+        best_model_dir.mkdir(parents=True, exist_ok=True)
+        best_model_path = best_model_dir / "best_model.pth"
         
         # 4. TensorBoard 设置
         run_name = f"ALB_PPO_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
-        log_dir = os.path.join(configs.log_dir, run_name)
-        writer = SummaryWriter(log_dir)
+        log_dir = resolve_workspace_path(configs.log_dir) / run_name
+        writer = SummaryWriter(str(log_dir))
         print(f"TensorBoard 日志目录: {log_dir}")
         
         memory = Memory()
@@ -456,6 +471,8 @@ def train(args):
                     t_mask, s_mask, w_mask = masks_list[i]
                     if t_mask.all():
                         if vec_env.envs[i].try_wait_for_resources():
+                            states[i] = refresh_env_observation(vec_env.envs[i])
+                            masks_list[i] = vec_env.envs[i].get_masks()
                             continue
                         
                         dynamic_penalty = configs.deadlock_penalty_constant
@@ -507,6 +524,7 @@ def train(args):
                          env_memories[i].logprobs.append(lp_tensor)
                          env_memories[i].rewards.append(reward)
                          env_memories[i].is_terminals.append(True)
+                         env_memories[i].is_truncated.append(False)
                          env_memories[i].masks.append((t_mask, s_mask, w_mask))
                          val_tensor = torch.tensor(val).to(device) if not isinstance(val, torch.Tensor) else val
                          env_memories[i].values.append(val_tensor)
@@ -534,6 +552,7 @@ def train(args):
                     if actions[i] is not None:
                         env_memories[i].rewards.append(step_rewards[i])
                         env_memories[i].is_terminals.append(step_dones[i])
+                        env_memories[i].is_truncated.append(False)
                         ep_rewards[i] += step_rewards[i]
                         dones[i] = step_dones[i]
                         states[i] = next_states[i]
@@ -580,11 +599,14 @@ def train(args):
             
             # Combine memories
             for i in range(num_envs):
+                if env_memories[i].is_terminals and not env_memories[i].is_terminals[-1]:
+                    env_memories[i].is_truncated[-1] = True
                 memory.states.extend(env_memories[i].states)
                 memory.actions.extend(env_memories[i].actions)
                 memory.logprobs.extend(env_memories[i].logprobs)
                 memory.rewards.extend(env_memories[i].rewards)
                 memory.is_terminals.extend(env_memories[i].is_terminals)
+                memory.is_truncated.extend(env_memories[i].is_truncated)
                 memory.masks.extend(env_memories[i].masks)
                 memory.values.extend(env_memories[i].values)
             
@@ -669,10 +691,10 @@ def train(args):
                     print(f"NNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNew Best Model Saved! Makespan: {best_makespan}")
                     
                     # [Real-time Tracer] 实时快照抓拍最好成绩的排单策略
-                    trace_dir = "checkpoints/eval_traces"
-                    os.makedirs(trace_dir, exist_ok=True)
-                    trace_path = os.path.join(trace_dir, "best_schedule_trace.txt")
-                    with open(trace_path, "w", encoding="utf-8") as f:
+                    trace_dir = model_dir / "eval_traces"
+                    trace_dir.mkdir(parents=True, exist_ok=True)
+                    trace_path = trace_dir / "best_schedule_trace.txt"
+                    with trace_path.open("w", encoding="utf-8") as f:
                         for (tid, sid, team, start, end) in best_sch:
                             f.write(f"Station: {sid} \t| Task: {tid:04d} \t| Team: {team} \t| Start: {start:.1f} \t| End: {end:.1f}\n")
                             
@@ -689,11 +711,11 @@ def train(args):
                              })
                         import pandas as pd
                         df = pd.DataFrame(tasks_data)
-                        df.to_csv(os.path.join(trace_dir, f"Ep_{ep}_Best_Schedule.csv"), index=False)
+                        df.to_csv(trace_dir / f"Ep_{ep}_Best_Schedule.csv", index=False)
                         from utils.visualization import plot_gantt
                         try:
-                            plot_gantt(best_sch, os.path.join(trace_dir, f"Ep_{ep}_Gantt.png"))
-                            print(f"📸 Real-time Schedule Trace exported to {trace_dir}/Ep_{ep}_Gantt.png")
+                            plot_gantt(best_sch, str(trace_dir / f"Ep_{ep}_Gantt.png"))
+                            print(f"📸 Real-time Schedule Trace exported to {trace_dir / f'Ep_{ep}_Gantt.png'}")
                         except Exception as e:
                             pass
                         
@@ -708,7 +730,7 @@ def train(args):
         print("="*50)
         
         # 加载最好验证参数
-        if os.path.exists(best_model_path):
+        if best_model_path.exists():
              print(f"加载训练历史上最好的验证模型用于最终推演: {best_model_path}")
              try:
                  model.load_state_dict(torch.load(best_model_path, map_location=device))
@@ -718,12 +740,12 @@ def train(args):
         # 配置 PPO 最终推演
         print("\n>>> [1/2] 开始执行 PPO Agent 的终局推演...")
         # 重新实例环境，避免脏数据
-        eval_env = AirLineEnv_Graph(data_path_or_dir=data_path, seed=2026)
+        eval_env = AirLineEnv_Graph(data_path_or_dir=str(data_path), seed=2026)
         ppo_makespan, ppo_balance, _, ppo_assigned, ppo_duration, *rest = evaluate_model(eval_env, agent, num_runs=1, temperature=configs.eval_temperature)
         
         # 配置 GA 基准对抗
         print("\n>>> [2/2] 开始执行 Genetic Algorithm (GA) 基线推演...")
-        ga_env = AirLineEnv_Graph(data_path_or_dir=data_path, seed=2026)
+        ga_env = AirLineEnv_Graph(data_path_or_dir=str(data_path), seed=2026)
         ga_scheduler = GeneticAlgorithmScheduler(ga_env, pop_size=30, max_gen=20)
         ga_start = time.time()
         ga_makespan, ga_balance, ga_assigned = ga_scheduler.run()
@@ -741,10 +763,10 @@ def train(args):
         print("#"*60 + "\n")
         
         # 导出最佳 PPO 与 GA 细节到各自的文件夹及画图
-        output_dir_ppo = os.path.join("results", "PPO")
-        output_dir_ga = os.path.join("results", "GA")
-        os.makedirs(output_dir_ppo, exist_ok=True)
-        os.makedirs(output_dir_ga, exist_ok=True)
+        output_dir_ppo = resolve_workspace_path(Path("results") / "PPO")
+        output_dir_ga = resolve_workspace_path(Path("results") / "GA")
+        output_dir_ppo.mkdir(parents=True, exist_ok=True)
+        output_dir_ga.mkdir(parents=True, exist_ok=True)
         
         def save_schedule(tasks, prefix_name, target_dir):
             if not tasks: return
@@ -759,8 +781,9 @@ def train(args):
                      'Duration': end - start
                  })
             df = pd.DataFrame(tasks_data)
-            df.to_csv(os.path.join(target_dir, f"{prefix_name}_schedule.csv"), index=False)
-            plot_gantt(tasks, os.path.join(target_dir, f"{prefix_name}_gantt.png"))
+            target_path = Path(target_dir)
+            df.to_csv(target_path / f"{prefix_name}_schedule.csv", index=False)
+            plot_gantt(tasks, str(target_path / f"{prefix_name}_gantt.png"))
             
         print(f"正在向目录 ./results/PPO 与 ./results/GA 保存排程细节与甘特图...")
         save_schedule(ppo_assigned, "PPO_Final", output_dir_ppo)

@@ -43,7 +43,7 @@ def check(condition, name):
 
 
 def _make_agent_and_env(device, use_ema=False):
-    DATA = os.path.join(ROOT_DIR, "data", "290.csv")
+    DATA = os.path.join(ROOT_DIR, "data", "283.csv")
     cfg = Config()
     cfg.n_w = 40
     cfg.n_m = 5

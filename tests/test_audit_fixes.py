@@ -14,7 +14,7 @@ class TestAuditFixes(unittest.TestCase):
     
     @classmethod
     def setUpClass(cls):
-        cls.data_path = "data/290.csv"
+        cls.data_path = "data/283.csv"
         # 确保有一个可以用来测试的文件
         if not os.path.exists(cls.data_path):
             raise FileNotFoundError(f"Test data {cls.data_path} not found.")

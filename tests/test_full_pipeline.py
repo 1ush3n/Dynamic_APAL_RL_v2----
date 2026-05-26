@@ -56,7 +56,7 @@ def _build_config(**overrides):
 def test_mini_training_single_env():
     """最简训练：1个环境 5个episode 无随机化"""
     print("\n--- test_mini_training_single_env ---")
-    DATA = os.path.join(ROOT_DIR, "data", "290.csv")
+    DATA = os.path.join(ROOT_DIR, "data", "283.csv")
     tmp_log = tempfile.mkdtemp(prefix="test_tb_")
 
     cfg = _build_config(
@@ -159,7 +159,7 @@ def test_mini_training_single_env():
 def test_mini_training_multi_env():
     """DPPO 多环境训练：4环境 10episode"""
     print("\n--- test_mini_training_multi_env ---")
-    DATA = os.path.join(ROOT_DIR, "data", "290.csv")
+    DATA = os.path.join(ROOT_DIR, "data", "283.csv")
 
     cfg = _build_config(
         n_w=40, n_m=5, num_envs=4,
@@ -295,7 +295,7 @@ def test_mini_training_multi_env():
 def test_domain_randomization_training():
     """域随机化工时扰动训练"""
     print("\n--- test_domain_randomization_training ---")
-    DATA = os.path.join(ROOT_DIR, "data", "290.csv")
+    DATA = os.path.join(ROOT_DIR, "data", "283.csv")
     tmp_log = tempfile.mkdtemp(prefix="test_dr_")
 
     cfg = _build_config(
@@ -375,7 +375,7 @@ def test_domain_randomization_training():
 def test_checkpoint_save_and_load():
     """模型保存后能否正确加载"""
     print("\n--- test_checkpoint_save_and_load ---")
-    DATA = os.path.join(ROOT_DIR, "data", "290.csv")
+    DATA = os.path.join(ROOT_DIR, "data", "283.csv")
 
     cfg = _build_config(
         n_w=40, n_m=5,

@@ -1,11 +1,12 @@
-import os
 import sys
 import numpy as np
 import pandas as pd
 import random
+from pathlib import Path
 
 # 添加项目根目录到 sys.path
-sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PROJECT_ROOT))
 from configs import configs
 
 def generate_worker_pool():
@@ -14,10 +15,10 @@ def generate_worker_pool():
     
     # 根据用户请求，为了满足3000级别超大订单集的鲁棒性，直接生成 1000 名全技能库超级备用池！
     n_w_max = 1000
-    output_path = getattr(configs, 'worker_pool_path', 'data/worker_pool_fixed.csv')
+    output_path = Path(getattr(configs, 'worker_pool_path', 'data/worker_pool_fixed.csv'))
     
     # 确保输出目录存在
-    os.makedirs(os.path.dirname(output_path), exist_ok=True)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
     
     workers = []
     

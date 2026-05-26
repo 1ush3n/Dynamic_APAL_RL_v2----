@@ -1,9 +1,9 @@
 import pandas as pd
 import torch
 import numpy as np
-import os
 import re
 import networkx as nx
+from pathlib import Path
 
 def load_data(file_path):
     """
@@ -35,16 +35,17 @@ def load_data(file_path):
             'id_map': dict (原始ID -> 内部ID 的映射)
         }
     """
-    if not os.path.exists(file_path):
-        raise FileNotFoundError(f"Data file not found: {file_path}")
+    path = Path(file_path)
+    if not path.exists():
+        raise FileNotFoundError(f"Data file not found: {path}")
         
     # ------------------
     # 1. 读取数据
     # ------------------
-    if file_path.endswith('.csv'):
-        df = pd.read_csv(file_path)
+    if path.suffix.lower() == '.csv':
+        df = pd.read_csv(path)
     else:
-        df = pd.read_excel(file_path)
+        df = pd.read_excel(path)
     
     # ------------------
     # 2. 列名标准化
@@ -246,9 +247,9 @@ def load_data(file_path):
 
 if __name__ == "__main__":
     # 测试代码
-    path = "3000.csv"
-    if os.path.exists(path):
+    path = Path("data") / "3182.csv"
+    if path.exists():
         data = load_data(path)
         print("Edges Shape:", data['precedence_edges'].shape)
     else:
-        print("未找到测试文件 3000.csv")
+        print(f"未找到测试文件 {path}")

@@ -55,7 +55,7 @@ def _make_agent(device, total_updates=10):
 
 def test_reward_calculation():
     print("\n--- test_reward_calculation ---")
-    DATA = os.path.join(ROOT_DIR, "data", "290.csv")
+    DATA = os.path.join(ROOT_DIR, "data", "283.csv")
     cfg.configs.n_w = 40
     cfg.configs.n_m = 5
 
@@ -101,7 +101,7 @@ def test_reward_calculation():
 
 def test_reward_monotonicity():
     print("\n--- test_reward_monotonicity ---")
-    DATA = os.path.join(ROOT_DIR, "data", "290.csv")
+    DATA = os.path.join(ROOT_DIR, "data", "283.csv")
     cfg.configs.n_w = 40
     cfg.configs.n_m = 5
 
@@ -137,7 +137,7 @@ def test_reward_monotonicity():
 
 def test_model_forward():
     print("\n--- test_model_forward ---")
-    DATA = os.path.join(ROOT_DIR, "data", "290.csv")
+    DATA = os.path.join(ROOT_DIR, "data", "283.csv")
     cfg.configs.n_w = 40
     cfg.configs.n_m = 5
 
@@ -161,7 +161,7 @@ def test_model_forward():
 
 def test_critic_value():
     print("\n--- test_critic_value ---")
-    DATA = os.path.join(ROOT_DIR, "data", "290.csv")
+    DATA = os.path.join(ROOT_DIR, "data", "283.csv")
     cfg.configs.n_w = 40
     cfg.configs.n_m = 5
 
@@ -183,7 +183,7 @@ def test_critic_value():
 
 def test_select_action_no_grad():
     print("\n--- test_select_action_no_grad ---")
-    DATA = os.path.join(ROOT_DIR, "data", "290.csv")
+    DATA = os.path.join(ROOT_DIR, "data", "283.csv")
     cfg.configs.n_w = 40
     cfg.configs.n_m = 5
 
@@ -210,7 +210,7 @@ def test_select_action_no_grad():
 
 def test_select_action_deterministic_vs_stochastic():
     print("\n--- test_select_action_deterministic_vs_stochastic ---")
-    DATA = os.path.join(ROOT_DIR, "data", "290.csv")
+    DATA = os.path.join(ROOT_DIR, "data", "283.csv")
     cfg.configs.n_w = 40
     cfg.configs.n_m = 5
     torch.manual_seed(42)
@@ -246,7 +246,7 @@ def test_select_action_deterministic_vs_stochastic():
 
 def test_ppo_update_no_nan():
     print("\n--- test_ppo_update_no_nan ---")
-    DATA = os.path.join(ROOT_DIR, "data", "290.csv")
+    DATA = os.path.join(ROOT_DIR, "data", "283.csv")
     cfg.configs.n_w = 40
     cfg.configs.n_m = 5
 
@@ -297,7 +297,7 @@ def test_ppo_update_no_nan():
 
 def test_parameters_change_after_update():
     print("\n--- test_parameters_change_after_update ---")
-    DATA = os.path.join(ROOT_DIR, "data", "290.csv")
+    DATA = os.path.join(ROOT_DIR, "data", "283.csv")
     cfg.configs.n_w = 40
     cfg.configs.n_m = 5
     cfg.configs.use_schedule_free = False
@@ -349,7 +349,7 @@ def test_parameters_change_after_update():
 
 def test_model_encoder_no_nan():
     print("\n--- test_model_encoder_no_nan ---")
-    DATA = os.path.join(ROOT_DIR, "data", "290.csv")
+    DATA = os.path.join(ROOT_DIR, "data", "283.csv")
     cfg.configs.n_w = 40
     cfg.configs.n_m = 5
 

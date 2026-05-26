@@ -66,7 +66,7 @@ def run_shadow_verification():
     configs.enable_shadow_mask_verification = True
     
     # 实例化单环境
-    data_file = PROJECT_ROOT / "data" / "290.csv"
+    data_file = PROJECT_ROOT / "data" / "283.csv"
     worker_pool = PROJECT_ROOT / "data" / "worker_pool_fixed.csv"
     assert data_file.exists(), f"找不到工序数据文件: {data_file}"
     assert worker_pool.exists(), f"找不到工人池文件: {worker_pool}"

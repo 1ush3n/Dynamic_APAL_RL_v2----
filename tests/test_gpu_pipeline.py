@@ -42,13 +42,13 @@ def run_gpu_integration_test():
     print(f"✅ 检测到 GPU 设备: {device_name}")
 
     # 2. 截取前 33 行作为极小测试集 (包含约 30 个有效工序)
-    source_csv = PROJECT_ROOT / "data" / "290.csv"
+    source_csv = PROJECT_ROOT / "data" / "283.csv"
     temp_csv = PROJECT_ROOT / "data" / "mini_test.csv"
     
     if not source_csv.exists():
-        raise FileNotFoundError(f"未找到源数据集 290.csv: {source_csv.resolve()}")
+        raise FileNotFoundError(f"未找到源数据集 283.csv: {source_csv.resolve()}")
 
-    print("📦 正在从 290.csv 提取前 33 行构建极小测试集...")
+    print("📦 正在从 283.csv 提取前 33 行构建极小测试集...")
     try:
         df = pd.read_csv(source_csv, encoding="utf-8")
         df_mini = df.head(33)

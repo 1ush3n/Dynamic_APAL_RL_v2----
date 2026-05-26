@@ -1,11 +1,10 @@
-import os
 import datetime
+from pathlib import Path
 
 class TrainingReporter:
     def __init__(self, log_dir="results/reports"):
-        self.log_dir = log_dir
-        if not os.path.exists(self.log_dir):
-            os.makedirs(self.log_dir)
+        self.log_dir = Path(log_dir)
+        self.log_dir.mkdir(parents=True, exist_ok=True)
             
         self.history = []
         
@@ -25,7 +24,7 @@ class TrainingReporter:
             return
             
         timestamp = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-        report_path = os.path.join(self.log_dir, f"report_ep{current_ep}_{timestamp}.md")
+        report_path = self.log_dir / f"report_ep{current_ep}_{timestamp}.md"
         
         recent_records = self.history[-10:] # last 10 evals
         best_record = min(self.history, key=lambda x: x['makespan'])

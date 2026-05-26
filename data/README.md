@@ -104,44 +104,88 @@
 
 ## 4. 拓扑层级结构定义
 
-### 4.1 三级树状结构
+### 4.1 三级层级结构图
 
+```mermaid
+flowchart TB
+    subgraph L1["🔵 Level 1: Root 根节点"]
+        direction LR
+        A["A<br/>工时=0 人数=0<br/>代表一个装配大阶段"]
+        B["B<br/>工时=0 人数=0<br/>下一个大阶段"]
+    end
+
+    subgraph L2["🟢 Level 2: Sub 子组 / 里程碑"]
+        direction LR
+        A1["A-1<br/>无紧前"]
+        A2["A-2<br/>紧前: A-1"]
+        A3["A-3<br/>紧前: A-2"]
+        A4["A-4<br/>紧前: A-2"]
+        A5["A-5<br/>紧前: A-4, A-3"]
+        A6["A-6<br/>紧前: A-4, A-3"]
+        B1["B-1<br/>..."]
+    end
+
+    subgraph L3["🟡 Level 3: Task 具体工序"]
+        direction LR
+        T1["工序1<br/>工种=N 人数=M<br/>工时=H h"]
+        T2["工序2<br/>工种=N 人数=M<br/>工时=H h"]
+        T3["工序..."]
+    end
+
+    A --> A1
+    A1 -.-> T1
+    A1 -.-> T2
+    A1 -.-> T3
 ```
-Root (A)                     ← Level 1: 根节点，代表一个装配大阶段
- ├── Sub (A-1)               ← Level 2: 子组/里程碑节点，代表一个子装配区域
- │    ├── Task (AAQS00-0010) ← Level 3: 具体工序，有工时、技能、人数需求
- │    ├── Task (FAQJ00-3450)
- │    └── Task (...)
- ├── Sub (A-2)               ← Level 2: 同一 Root 的下一个子组
- │    └── Task (...)
- └── ...
 
-Root (B)                     ← Level 1: 下一个根节点
- ├── Sub (B-1)
- │    └── Task (...)
- └── ...
+> **说明**：Root 和 Sub 是虚拟节点（工时为 0、需求人数为 0），仅起拓扑组织作用；Task 是真实工序节点，包含工种、人数需求、工时等属性。每个 Sub 下可挂任意数量 Task。
+
+### 4.2 Sub 层级并行分支拓扑图
+
+飞机脉动线是**单向流动**的，工序在站位上不能回退。Sub 之间的依赖由 `紧前工序AO号` 字段显式定义，**支持并行分支**。
+
+> **以下拓扑以 283.csv 真实数据绘制**，A-3 和 A-4 均以 A-2 为紧前，形成并行分支；A-5 和 A-6 均以 "A-4,A-3" 为紧前，形成归并→再分叉结构。
+
+```mermaid
+flowchart LR
+    A["🔵 Root A"] -->|Rule E| A1["🟢 Sub A-1"]
+    A1 -->|Rule A| Tasks1["📋 A-1 下属 Task<br/>AAQS00-0010 等<br/>工种=2 人数=2~3<br/>工时=1.7~50h"]
+    Tasks1 -->|Rule B| A2["🟢 Sub A-2<br/>紧前: A-1"]
+    A2 -->|Rule A| Tasks2["📋 A-2 下属 Task<br/>AFQJ00-0100 等<br/>工种=1~5 人数=1~5"]
+
+    Tasks2 -->|Rule B| A3["🟢 Sub A-3<br/>紧前: A-2"]
+    Tasks2 -->|Rule B| A4["🟢 Sub A-4<br/>紧前: A-2"]
+
+    A3 -->|Rule A| Tasks3["📋 A-3 下属 Task"]
+    A4 -->|Rule A| Tasks4["📋 A-4 下属 Task"]
+
+    Tasks3 -->|Rule B| A5["🟢 Sub A-5<br/>紧前: A-4, A-3"]
+    Tasks4 -->|Rule B| A5
+    Tasks3 -->|Rule B| A6["🟢 Sub A-6<br/>紧前: A-4, A-3"]
+    Tasks4 -->|Rule B| A6
+
+    A5 -->|Rule A| Tasks5["📋 A-5 下属 Task"]
+    A6 -->|Rule A| Tasks6["📋 A-6 下属 Task"]
+
+    Tasks5 -->|Rule C<br/>终端→下一Root| NextRoot["🔵 下一 Root<br/>B (若存在)"]
+    Tasks6 -->|Rule C<br/>终端→下一Root| NextRoot
 ```
 
-### 4.2 层级依赖的物流流向
+> **拓扑解读**：
+> - **A-3 与 A-4 并行**：A-2 完成后，A-3 和 A-4 可同时开始
+> - **A-5 与 A-6 归并→再分叉**：A-5 的紧前为 "A-4,A-3"，意味着 A-3 **且** A-4 都完成后 A-5 才能开始；A-6 同理
+> - **终端 Sub**：A-5 和 A-6 无 Sub 后继，其所有 Task 完成后流向下一 Root
+> - **Rule D（显式紧前）**：Task 之间的工艺依赖（如 FDQJ00-2000 ← FAQJ00-3450）在图中的 Task 组内部生效
 
-飞机脉动线是**单向流动**的，工序在站位上不能回退。
+### 4.3 层级依赖关键规则
 
-Sub 之间的依赖关系由 Sub 行的 **`紧前工序AO号`** 显式定义，允许并行分支：
-
-```
-                    ┌──→ A-3 ──┐
-A → A-1 → A-2 ─────┤           ├──→ A-5 ──→ (B 或终点)
-                    └──→ A-4 ──┤
-                               └──→ A-6 ──→ (B 或终点)
-```
-
-关键规则：
-- Sub 的紧前关系由 `紧前工序AO号` 列定义（例如 A-4 的紧前为 A-2，A-5 的紧前为 "A-4,A-3"）
-- 多个 Sub 可以共享同一个紧前 Sub → **支持并行分支**
-- 某个 Sub 的所有 Task 流向后继 Sub（可能有多个）的路径完全由显式紧前决定
-- 终端 Sub（无 Sub 后继的 Sub）的所有 Task 流向下一个 Root
-- **Root 之间仍然严格单向流动**（B 必须在 A 之后开始）
-- **工序不能回退**：一旦进入某站位，后续任务只能延续或前进
+| 规则 | 说明 |
+|------|------|
+| Sub 紧前由 `紧前工序AO号` 显式定义 | 例如 A-4 的紧前为 A-2，A-5 的紧前为 "A-4,A-3" |
+| 多个 Sub 可共享同一紧前 | **支持并行分支** |
+| Task 流向由所属 Sub 的显式后继决定 | 路径完全由 Sub 紧前字段定义 |
+| 终端 Sub 的 Task 流向下一个 Root | 严格单向，不跨 Root 回退 |
+| 工序不能回退 | 一旦进入某站位，后续任务只能延续或前进 |
 
 ---
 
@@ -159,6 +203,37 @@ def load_data(file_path: str) -> dict:
 
 ### 5.2 处理流程 (5 步)
 
+```mermaid
+flowchart LR
+    subgraph S1["Step 1: 读取"]
+        A["📄 .csv / .xlsx"]
+    end
+
+    subgraph S2["Step 2: 标准化"]
+        B["列名映射<br/>中文→内部名"]
+        B2["缺失列填充<br/>默认值"]
+        B3["工时校验<br/>负数→ValueError"]
+    end
+
+    subgraph S3["Step 3: 映射"]
+        C["AO号 → internal_id<br/>0-based 行号"]
+    end
+
+    subgraph S4["Step 4: 解析"]
+        D1["Pass 1<br/>状态机扫描<br/>Root/Sub/Task 判定"]
+        D2["Pass 2<br/>隐式边 Rule A/B/C/E"]
+        D3["Pass 3<br/>显式边 Rule D"]
+    end
+
+    subgraph S5["Step 5: 输出"]
+        E1["边去重"]
+        E2["环路检测<br/>networkx"]
+        E3["组装 dict<br/>→ Environment"]
+    end
+
+    A --> B --> B2 --> B3 --> C --> D1 --> D2 --> D3 --> E1 --> E2 --> E3
+```
+
 ```
 Step 1: 读取原始文件
    ├─ .csv → pd.read_csv()
@@ -173,12 +248,12 @@ Step 3: ID 映射
    └─ 基于 DataFrame 行号生成 internal_id (0-based)
        id_map: {"AAQS00-0010" → 2, "FAQJ00-3450" → 3, ...}
 
-Step 4: 状态机解析 (2 Pass)
+Step 4: 状态机解析 (3 Pass)
    ├─ Pass 1: 扫描所有行，识别 Root / Sub / Task
    │   根据 AO号 格式进行启发式判定
    │   维护 current_root 和 current_sub 状态指针
-   └─ Pass 2: 构建隐式边 (Rule A/B/C/E)
-        Pass 3: 构建显式边 (Rule D / 紧前工序)
+   ├─ Pass 2: 构建隐式边 (Rule A/B/C/E)
+   └─ Pass 3: 构建显式边 (Rule D / 紧前工序)
 
 Step 5: 校验与输出
    ├─ 边去重
@@ -381,7 +456,7 @@ raw_data = load_data(file_path)
 ```python
 from data_loader import load_data
 
-data = load_data("data/290.csv")
+data = load_data("data/283.csv")
 
 print(f"任务总数: {data['num_tasks']}")
 print(f"边矩阵形状: {data['precedence_edges'].shape}")  # [2, E]
@@ -394,7 +469,7 @@ print(f"ID映射条目: {len(data['id_map'])}")
 from data_loader import load_data
 import torch
 
-data = load_data("data/715.csv")
+data = load_data("data/680.csv")
 
 # 验证 1: 节点数一致
 assert data['num_tasks'] == len(data['task_df'])
@@ -438,7 +513,7 @@ cd Dynamic_APAL_RL_v2-重构版
 python data_loader.py
 ```
 
-脚本内置的 `__main__` 会尝试加载 `3000.csv` 并打印边矩阵的形状。
+脚本内置的 `__main__` 会尝试加载 `3182.csv` 并打印边矩阵的形状。
 
 ---
 
@@ -450,7 +525,7 @@ python data_loader.py
 
 ### 11.2 功能
 
-基于模板数据集（如 `715.csv`）通过随机删除和插入节点生成变体数据集，用于测试数据加载管线在非标准拓扑下的鲁棒性。
+基于模板数据集（如 `680.csv`）通过随机删除和插入节点生成变体数据集，用于测试数据加载管线在非标准拓扑下的鲁棒性。
 
 ### 11.3 当前合成数据集
 
@@ -468,19 +543,30 @@ python data_loader.py
 | `KeyError: 'skill_type'` | 列名不匹配 | 检查 CSV 是否包含列名候选列表中的任一名称 |
 | `assert edges.max() < num_tasks` | 紧前工序引用了不存在的节点 | 检查引用的 AO号 是否在数据表中存在 |
 
-## 附录 B: 完整边类型示意
+## 附录 B: 五条边规则速查图
 
-```
-        Rule E                Rule A
-    A ──→ A-1 ──→ Task1 ──┐            Rule D
-               └── Task2 ──┤  Rule B   ┌── Task1→Task3 (若显式指定)
-                           ├──→ A-3 ──┤
-          A-1 ──→ A-2 ──→ Task3 ──┘    ├──→ A-5 ──→ B  ←── Rule C
-                           ├──→ A-4 ──┤
-                    └── Task4 ──┘       └──→ A-6 ──→ B  ←── Rule C
+```mermaid
+flowchart LR
+    subgraph Level["节点层级"]
+        R["🔵 Root<br/>虚拟节点"]
+        S["🟢 Sub<br/>虚拟节点"]
+        T["📋 Task<br/>真实工序"]
+    end
 
-    (A-3 和 A-4 并行，两者都完成后方可进入 A-5/A-6)
-    (A-5 和 A-6 并行，均无 Sub 后继 → 终端 → 流向下一 Root)
+    subgraph Rules["5条边规则"]
+        direction LR
+        E["Rule E<br/>Root → First Sub<br/>阶段起始"]
+        A["Rule A<br/>Sub → Tasks<br/>子组包含"]
+        B["Rule B<br/>Task → 后继 Sub<br/>基于Sub显式紧前"]
+        C["Rule C<br/>终端Task → Next Root<br/>跨阶段流转"]
+        D["Rule D<br/>紧前Task → 后继Task<br/>工艺依赖"]
+    end
+
+    R -->|Rule E| S
+    S -->|Rule A| T
+    T -->|Rule B| S
+    T -->|Rule C| R
+    T -->|Rule D| T
 ```
 
 | 边类型 | src | dst | 方向含义 |

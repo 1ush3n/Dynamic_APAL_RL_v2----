@@ -2,7 +2,7 @@
 数据加载全场景测试。
 
 覆盖场景：
-  1. 标准 CSV 加载（290.csv / 715.csv）
+  1. 标准 CSV 加载（283.csv / 680.csv）
   2. Excel 文件加载
   3. 不存在的文件路径（异常路径）
   4. 负工时的数据行检测
@@ -19,6 +19,7 @@ import numpy as np
 import pandas as pd
 import torch
 import networkx as nx
+from pathlib import Path
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT_DIR)
@@ -57,17 +58,17 @@ def cleanup(*paths):
 
 def test_valid_csv():
     print("\n--- test_valid_csv ---")
-    p1 = os.path.join(ROOT_DIR, "data", "290.csv")
-    p2 = os.path.join(ROOT_DIR, "data", "715.csv")
+    p1 = os.path.join(ROOT_DIR, "data", "283.csv")
+    p2 = os.path.join(ROOT_DIR, "data", "680.csv")
 
     d1 = load_data(p1)
-    check(isinstance(d1, dict) and 'task_df' in d1, "290.csv loads and returns dict")
-    check(d1['num_tasks'] > 0, f"290.csv has positive num_tasks (got {d1['num_tasks']})")
+    check(isinstance(d1, dict) and 'task_df' in d1, "283.csv loads and returns dict")
+    check(d1['num_tasks'] > 0, f"283.csv has positive num_tasks (got {d1['num_tasks']})")
     check(isinstance(d1['precedence_edges'], torch.Tensor), "precedence_edges is Tensor")
     check('id_map' in d1, "id_map exists")
 
     d2 = load_data(p2)
-    check(d2['num_tasks'] > 0, f"715.csv has positive num_tasks (got {d2['num_tasks']})")
+    check(d2['num_tasks'] > 0, f"680.csv has positive num_tasks (got {d2['num_tasks']})")
     check(d1['num_tasks'] != d2['num_tasks'], "290 and 715 have different num_tasks")
 
 
@@ -144,7 +145,7 @@ def test_cycle_detection():
 
 def test_data_structure_integrity():
     print("\n--- test_data_structure_integrity ---")
-    p = os.path.join(ROOT_DIR, "data", "290.csv")
+    p = os.path.join(ROOT_DIR, "data", "283.csv")
     d = load_data(p)
 
     check(d['num_tasks'] == len(d['task_df']), "num_tasks matches DataFrame length")
@@ -158,6 +159,13 @@ def test_data_structure_integrity():
     check('duration' in df.columns, "duration column exists")
     check('skill_type' in df.columns, "skill_type column exists (default fill)")
     check('demand_workers' in df.columns, "demand_workers column exists (default fill)")
+
+
+def test_pathlib_path_input():
+    print("\n--- test_pathlib_path_input ---")
+    p = Path(ROOT_DIR) / "data" / "283.csv"
+    d = load_data(p)
+    check(d['num_tasks'] > 0, "load_data accepts pathlib.Path input")
 
 
 def test_multi_dataset_loading():

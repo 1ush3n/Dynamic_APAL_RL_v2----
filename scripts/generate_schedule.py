@@ -1,30 +1,36 @@
 
-import os
 import torch
 import pandas as pd
 import numpy as np
-import glob
 import sys
+from pathlib import Path
 
 # 添加项目根目录到 Python 路径
-sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PROJECT_ROOT))
 
 from environment import AirLineEnv_Graph
 from models.hb_gat_pn import HBGATPN
 from ppo_agent import PPOAgent
 from configs import configs
 
+def resolve_project_path(path_like):
+    path = Path(path_like)
+    return path if path.is_absolute() else PROJECT_ROOT / path
+
+
 def find_latest_checkpoint(model_dir):
-    list_of_files = glob.glob(os.path.join(model_dir, '*.pth')) 
+    model_dir = resolve_project_path(model_dir)
+    list_of_files = list(model_dir.glob("*.pth"))
     if not list_of_files:
         return None
-    latest_file = max(list_of_files, key=os.path.getctime)
+    latest_file = max(list_of_files, key=lambda path: path.stat().st_ctime)
     return latest_file
 
 def generate_schedule(model_path=None):
     print("--- Generating Schedule (Deterministic) ---")
     
-    data_path = getattr(configs, 'data_file_path', 'data/290.csv')
+    data_path = getattr(configs, 'data_file_path', 'data/283.csv')
     env = AirLineEnv_Graph(data_path_or_dir=data_path)
     print(f"Dataset: {data_path}")
     
@@ -38,7 +44,10 @@ def generate_schedule(model_path=None):
         model_dir = "checkpoints"
         model_path = find_latest_checkpoint(model_dir)
         
-    if model_path and os.path.exists(model_path):
+    if model_path is not None:
+        model_path = resolve_project_path(model_path)
+
+    if model_path and model_path.exists():
         print(f"Loading weights from: {model_path}")
         try:
             model.load_state_dict(torch.load(model_path, map_location=device))
@@ -110,9 +119,9 @@ def generate_schedule(model_path=None):
     df = pd.DataFrame(schedule_log)
     df = df.sort_values("Start")
     
-    results_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "results")
-    os.makedirs(results_dir, exist_ok=True)
-    out_file = os.path.join(results_dir, "final_schedule.csv")
+    results_dir = PROJECT_ROOT / "results"
+    results_dir.mkdir(parents=True, exist_ok=True)
+    out_file = results_dir / "final_schedule.csv"
     
     df.to_csv(out_file, index=False)
     print(f"Schedule saved to: {out_file}")

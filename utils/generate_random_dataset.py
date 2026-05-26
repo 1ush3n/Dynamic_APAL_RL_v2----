@@ -1,7 +1,8 @@
 import sys
-import os
+from pathlib import Path
 # 把父目录加入系统路径以便加载 environment
-sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PROJECT_ROOT))
 
 import pandas as pd
 import numpy as np
@@ -49,11 +50,10 @@ def find_best_template(target_length):
     动态寻找 data 目录下最适合作为模板的 CSV 文件。
     优先寻找 >= target_length 且差距最小的。
     """
-    data_dir = 'data'
+    data_dir = PROJECT_ROOT / "data"
     candidates = []
-    for f in os.listdir(data_dir):
-        if f.endswith('.csv') and f not in ['worker_pool_fixed.csv']:
-            path = os.path.join(data_dir, f)
+    for path in data_dir.iterdir():
+        if path.suffix == ".csv" and path.name not in ["worker_pool_fixed.csv"]:
             try:
                 df = pd.read_csv(path, dtype=str)
                 if 'AO号' in df.columns and '类型' in df.columns:
@@ -232,7 +232,8 @@ def main():
         np.random.seed(args.seed)
         random.seed(args.seed)
         
-    os.makedirs(args.output_dir, exist_ok=True)
+    output_dir = Path(args.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
     
     print(f"开始生成随机数据集...")
     print(f"   - 预期生成数量: {args.num_samples}")
@@ -244,10 +245,10 @@ def main():
     for i in range(1, args.num_samples + 1):
         target_len = random.randint(args.min_length, args.max_length)
         template_path = find_best_template(target_len)
-        base_name = os.path.splitext(os.path.basename(template_path))[0]
+        base_name = Path(template_path).stem
         
         out_name = f"Mix_L{target_len}_T{base_name}_s{i}.csv"
-        out_path = os.path.join(args.output_dir, out_name)
+        out_path = output_dir / out_name
         
         try:
             drop_cnt, add_cnt = generate_random_dataset(template_path, out_path, target_len, args.time_var)
@@ -263,8 +264,8 @@ def main():
             
         except Exception as e:
             print(f"[FAIL] [{i}/{args.num_samples}] 生成 {out_name} 失败或验证不通过: {e}")
-            if os.path.exists(out_path):
-                os.remove(out_path) # 清理废弃数据
+            if out_path.exists():
+                out_path.unlink() # 清理废弃数据
         
     print("-" * 50)
     print(f"全部完成！成功生成并通过验证的合法数据集: {success_count}/{args.num_samples}")

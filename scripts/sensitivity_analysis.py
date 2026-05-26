@@ -13,8 +13,9 @@
     results/sensitivity/ 目录下生成 CSV 表格和对比图表
 """
 import sys
-import os
-sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from pathlib import Path
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PROJECT_ROOT))
 
 import argparse
 import json
@@ -368,7 +369,8 @@ def run_single_param_sweep(
 
 def plot_sensitivity(df: pd.DataFrame, param_name: str, output_dir: str):
     """生成灵敏度分析图表"""
-    os.makedirs(output_dir, exist_ok=True)
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
 
     param_vals = df['param_value'].values
     x_labels = [str(v) for v in param_vals]
@@ -408,13 +410,14 @@ def plot_sensitivity(df: pd.DataFrame, param_name: str, output_dir: str):
         fontsize=14, fontweight='bold'
     )
     plt.tight_layout()
-    save_path = os.path.join(output_dir, f'sensitivity_{param_name}.png')
+    save_path = output_dir / f'sensitivity_{param_name}.png'
     plt.savefig(save_path, dpi=150, bbox_inches='tight')
     plt.close(fig)
     print(f"  Chart saved: {save_path}")
 
 
 def generate_summary_report(all_results: Dict[str, pd.DataFrame], output_dir: str):
+    output_dir = Path(output_dir)
     """生成汇总报告"""
     summary_rows = []
     for param_name, df in all_results.items():
@@ -449,11 +452,11 @@ def generate_summary_report(all_results: Dict[str, pd.DataFrame], output_dir: st
     if not summary_df.empty:
         summary_df = summary_df.sort_values('Sensitivity %', key=lambda x: x.str.rstrip('%').astype(float), ascending=False)
 
-    summary_path = os.path.join(output_dir, 'sensitivity_summary.csv')
+    summary_path = output_dir / 'sensitivity_summary.csv'
     summary_df.to_csv(summary_path, index=False, encoding='utf-8-sig')
     print(f"\nSummary report: {summary_path}")
 
-    txt_path = os.path.join(output_dir, 'sensitivity_report.txt')
+    txt_path = output_dir / 'sensitivity_report.txt'
     with open(txt_path, 'w', encoding='utf-8') as f:
         f.write("=" * 70 + "\n")
         f.write("Parameter Sensitivity Analysis Report\n")
@@ -494,13 +497,13 @@ Examples:
     parser.add_argument('--values', type=str, help='Comma-separated values, e.g. "1e-4,5e-4,1e-3"')
     parser.add_argument('--all', action='store_true', help='Run all preset parameter grids')
     parser.add_argument('--quick-test', action='store_true', help='Quick test with only 10 episodes per run')
-    parser.add_argument('--data', type=str, default='data/290.csv', help='Dataset path for evaluation')
+    parser.add_argument('--data', type=str, default='data/283.csv', help='Dataset path for evaluation')
     parser.add_argument('--output', type=str, default='results/sensitivity', help='Output directory')
     parser.add_argument('--episodes', type=int, default=None, help='Override short episode count')
     args = parser.parse_args()
 
-    output_dir = args.output
-    os.makedirs(output_dir, exist_ok=True)
+    output_dir = Path(args.output)
+    output_dir.mkdir(parents=True, exist_ok=True)
 
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     print(f"Device: {device}")
@@ -522,7 +525,7 @@ Examples:
                 param_name, param_info['values'], args.data, device, short_episodes=eps
             )
             df.to_csv(
-                os.path.join(output_dir, f'raw_{param_name}.csv'),
+                output_dir / f'raw_{param_name}.csv',
                 index=False, encoding='utf-8-sig'
             )
             if 'error' not in df.columns or df['error'].isna().all():
@@ -546,7 +549,7 @@ Examples:
         eps = short_episodes or 50
         df = run_single_param_sweep(args.param, values, args.data, device, short_episodes=eps)
         df.to_csv(
-            os.path.join(output_dir, f'raw_{args.param}.csv'),
+            output_dir / f'raw_{args.param}.csv',
             index=False, encoding='utf-8-sig'
         )
         if 'error' not in df.columns or df['error'].isna().all():

@@ -59,7 +59,7 @@ utils.report_generator.TrainingReporter.add_record = sensitivity_patched_add_rec
 # 2. 模拟 Args 命令行参数类
 # ==========================================
 class SensitivityArgs:
-    def __init__(self, data_path="290.csv", seed=42, max_episodes=100):
+    def __init__(self, data_path="283.csv", seed=42, max_episodes=100):
         self.resume = False
         self.data_path = data_path
         self.seed = seed
@@ -182,7 +182,7 @@ def run_sensitivity_analysis():
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
             
-        args = SensitivityArgs(data_path="290.csv", seed=42, max_episodes=100)
+        args = SensitivityArgs(data_path="283.csv", seed=42, max_episodes=100)
         
         start_time = time.time()
         try:

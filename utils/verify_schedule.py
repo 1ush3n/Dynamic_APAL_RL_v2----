@@ -1,14 +1,13 @@
-import os
 import sys
 import pandas as pd
 import numpy as np
 import argparse
 import ast
+from pathlib import Path
 
-# 把当前路径和父路径加入，确保能够导入外层的数据结构
-current_dir = os.path.dirname(os.path.abspath(__file__))
-parent_dir = os.path.dirname(current_dir)
-sys.path.append(parent_dir)
+# 将项目根目录加入导入路径，便于直接运行验证脚本
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PROJECT_ROOT))
 
 from environment import AirLineEnv_Graph
 from configs import configs
@@ -287,7 +286,7 @@ def verify_schedule(data_path, schedule_path):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="独立的排程合法性检察官")
-    parser.add_argument('--data_path', type=str, required=True, help="环境的基础知识参数数据 (例如 data/290.csv)")
+    parser.add_argument('--data_path', type=str, required=True, help="环境的基础知识参数数据 (例如 data/283.csv)")
     parser.add_argument('--schedule_path', type=str, required=True, help="需要被调查的排程结果 (.csv)")
     args = parser.parse_args()
     

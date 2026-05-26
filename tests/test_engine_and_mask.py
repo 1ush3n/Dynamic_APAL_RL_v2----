@@ -120,7 +120,7 @@ def test_eventqueue_pop_empty():
 
 def test_mask_all_tasks_mask():
     print("\n--- test_mask_all_tasks_mask ---")
-    DATA = os.path.join(ROOT_DIR, "data", "290.csv")
+    DATA = os.path.join(ROOT_DIR, "data", "283.csv")
     configs.n_w = 40
     configs.n_m = 5
 
@@ -141,7 +141,7 @@ def test_mask_all_tasks_mask():
 
 def test_mask_valid_tasks_exist():
     print("\n--- test_mask_valid_tasks_exist ---")
-    DATA = os.path.join(ROOT_DIR, "data", "290.csv")
+    DATA = os.path.join(ROOT_DIR, "data", "283.csv")
     configs.n_w = 40
     configs.n_m = 5
 
@@ -159,7 +159,7 @@ def test_mask_valid_tasks_exist():
 
 def test_mask_after_step():
     print("\n--- test_mask_after_step ---")
-    DATA = os.path.join(ROOT_DIR, "data", "290.csv")
+    DATA = os.path.join(ROOT_DIR, "data", "283.csv")
     configs.n_w = 40
     configs.n_m = 5
 
@@ -186,7 +186,7 @@ def test_mask_after_step():
 
 def test_cpm_calculation():
     print("\n--- test_cpm_calculation ---")
-    DATA = os.path.join(ROOT_DIR, "data", "290.csv")
+    DATA = os.path.join(ROOT_DIR, "data", "283.csv")
     configs.n_w = 40
     configs.n_m = 5
 
@@ -202,7 +202,7 @@ def test_cpm_calculation():
 
 def test_worker_absence_injection():
     print("\n--- test_worker_absence_injection ---")
-    DATA = os.path.join(ROOT_DIR, "data", "290.csv")
+    DATA = os.path.join(ROOT_DIR, "data", "283.csv")
     configs.n_w = 40
     configs.n_m = 5
     configs.enable_dynamic_events = True
@@ -224,7 +224,7 @@ def test_worker_absence_injection():
 
 def test_station_slot_behavior():
     print("\n--- test_station_slot_behavior ---")
-    DATA = os.path.join(ROOT_DIR, "data", "290.csv")
+    DATA = os.path.join(ROOT_DIR, "data", "283.csv")
     configs.n_w = 40
     configs.n_m = 5
     configs.max_slots_per_station = 3

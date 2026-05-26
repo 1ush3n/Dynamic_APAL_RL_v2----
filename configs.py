@@ -8,7 +8,7 @@ class Config:
     # 路径配置 (Paths)
     # ------------------
     data_dir: str = "data"
-    data_file_path: str = os.path.join("data", "290.csv") # 默认验证集基准图
+    data_file_path: str = os.path.join("data", "283.csv") # 默认验证集基准图
     worker_pool_path: str = os.path.join("data", "worker_pool_fixed.csv")
     
     # ------------------

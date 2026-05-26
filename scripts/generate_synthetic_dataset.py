@@ -1,12 +1,13 @@
 """
 合成数据集生成工具。
-基于模板数据集（如 715.csv），通过随机删除和插入节点的方式生成变体数据集。
+基于模板数据集（如 680.csv），通过随机删除和插入节点的方式生成变体数据集。
 用于测试数据加载管线在非标准拓扑下的鲁棒性。
 运行方式: python scripts/generate_synthetic_dataset.py
 """
 import sys
-import os
-sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from pathlib import Path
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PROJECT_ROOT))
 import pandas as pd
 import numpy as np
 import random
@@ -132,23 +133,24 @@ def generate(template_path, target_length, seed):
                 G2.add_edge(p, u)
     import tempfile
     from data_loader import load_data
+    tmp_path = None
     try:
         # 使用 data_loader 的严格校验
         with tempfile.NamedTemporaryFile(suffix='.csv', delete=False) as f:
-            tmp_path = f.name
+            tmp_path = Path(f.name)
         df.to_csv(tmp_path, index=False, encoding='utf-8-sig')
         load_data(tmp_path)
-        os.remove(tmp_path)
+        tmp_path.unlink()
         return df
     except Exception as e:
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
+        if tmp_path is not None and tmp_path.exists():
+            tmp_path.unlink()
         print(f"Validation failed for seed {seed}: {e}")
         return None
 
 if __name__ == "__main__":
-    out_dir = "data/random_datasets"
-    os.makedirs(out_dir, exist_ok=True)
+    out_dir = PROJECT_ROOT / "data" / "random_datasets"
+    out_dir.mkdir(parents=True, exist_ok=True)
     
     generated = 0
     seed = 0
@@ -156,11 +158,11 @@ if __name__ == "__main__":
     
     while generated < 50:
         target_len = random.randint(200, 500)
-        df = generate('data/715.csv', target_len, seed)
+        df = generate(PROJECT_ROOT / "data" / "680.csv", target_len, seed)
         if df is not None:
             # 文件名包含节点数量和随机种子
             filename = f"syn_{len(df)}_{seed}.csv"
-            out_path = os.path.join(out_dir, filename)
+            out_path = out_dir / filename
             df.to_csv(out_path, index=False, encoding='utf-8-sig')
             print(f"[{generated+1}/50] 成功生成: {filename} (包含 {len(df)} 个工序)")
             generated += 1

@@ -15,7 +15,7 @@ from configs import configs
 
 try:
     print("Testing environment reset and step...")
-    env = AirLineEnv_Graph(data_path_or_dir='data/290.csv', seed=42)
+    env = AirLineEnv_Graph(data_path_or_dir='data/283.csv', seed=42)
     obs = env.reset()
     
     print("Testing agent action selection...")

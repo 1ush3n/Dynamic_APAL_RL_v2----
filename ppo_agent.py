@@ -8,6 +8,8 @@ from torch_geometric.loader import DataLoader
 import math
 import copy
 import numpy as np
+import gc
+from contextlib import nullcontext
 from typing import Tuple, List, Dict, Optional, Any
 from torch_geometric.data import HeteroData
 from configs import configs
@@ -72,9 +74,107 @@ class PPOAgent:
         
         self.total_timesteps = max(1, total_timesteps)
         self.current_step = 0
-        self.scaler = torch.amp.GradScaler('cuda')
+        self.amp_device_type = self.device.type if isinstance(self.device, torch.device) else str(self.device)
+        self.amp_enabled = self.amp_device_type == "cuda"
+        self.scaler = torch.amp.GradScaler(self.amp_device_type, enabled=self.amp_enabled)
         
         # 自适应评估新旧策略差距 (KL散度) 的方法在 update 尾部变动 LR。
+
+    def autocast_context(self):
+        """返回与当前设备匹配的 AMP 上下文，CPU 路径默认禁用混合精度。"""
+        if self.amp_enabled:
+            return torch.amp.autocast(device_type=self.amp_device_type)
+        return nullcontext()
+
+    def clear_device_cache(self) -> None:
+        """按当前设备清理缓存，降低连续 PPO 更新后的显存/内存残留风险。"""
+        gc.collect()
+        if self.amp_device_type == "cuda" and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    def get_memory_snapshot(self) -> Dict[str, float]:
+        """返回当前设备显存快照，单位 GB；CPU 环境返回 0。"""
+        if self.amp_device_type != "cuda" or not torch.cuda.is_available():
+            return {"allocated_gb": 0.0, "reserved_gb": 0.0}
+        return {
+            "allocated_gb": torch.cuda.memory_allocated() / 1024**3,
+            "reserved_gb": torch.cuda.memory_reserved() / 1024**3,
+        }
+
+    @staticmethod
+    def compute_gae_returns(
+        rewards: List[float],
+        terminals: List[bool],
+        values: List[Any],
+        gamma: float,
+        gae_lambda: float,
+        truncated: Optional[List[bool]] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """
+        计算 GAE 优势和 Critic 目标回报。
+
+        truncated 表示 rollout 边界；遇到 terminal 或 truncated 都重置递推，
+        防止多个 APAL 环境轨迹拼接后优势估计跨边界泄漏。
+        """
+        if truncated is None or len(truncated) != len(rewards):
+            truncated = [False] * len(rewards)
+
+        value_tensor = torch.as_tensor(values, dtype=torch.float32)
+        advantages: List[float] = []
+        gae = 0.0
+        next_value = 0.0
+
+        for step in reversed(range(len(rewards))):
+            if terminals[step] or truncated[step]:
+                next_value = 0.0
+                gae = 0.0
+
+            delta = float(rewards[step]) + gamma * float(next_value) - float(value_tensor[step])
+            gae = delta + gamma * gae_lambda * gae
+            advantages.insert(0, gae)
+            next_value = float(value_tensor[step])
+
+        advantage_tensor = torch.tensor(advantages, dtype=torch.float32)
+        return_tensor = advantage_tensor + value_tensor
+        return advantage_tensor, return_tensor
+
+    @staticmethod
+    def compute_stable_log_ratio_and_ratio(
+        current_logprob: torch.Tensor,
+        old_logprob: torch.Tensor,
+        clamp_abs: float = 20.0,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """
+        计算 PPO log_ratio 与数值安全 ratio。
+
+        不修改真实 current_logprob，只在 exp 前裁剪 log_ratio，避免极端概率比溢出。
+        """
+        log_ratio = current_logprob - old_logprob
+        safe_log_ratio = torch.clamp(log_ratio, min=-clamp_abs, max=clamp_abs)
+        ratio = torch.exp(safe_log_ratio)
+        return log_ratio, safe_log_ratio, ratio
+
+    @staticmethod
+    def compute_value_loss(
+        state_values: torch.Tensor,
+        returns: torch.Tensor,
+        old_values: Optional[torch.Tensor] = None,
+        clip_range: float = 0.2,
+    ) -> torch.Tensor:
+        """
+        计算 PPO value clipping loss。
+
+        当 old_values 缺失时回退为普通 MSE，保持历史 Memory 兼容。
+        """
+        value_losses = (state_values - returns).pow(2)
+        if old_values is None:
+            return value_losses.mean()
+
+        old_values = old_values.to(device=state_values.device, dtype=state_values.dtype)
+        clipped_values = old_values + torch.clamp(state_values - old_values, -clip_range, clip_range)
+        clipped_losses = (clipped_values - returns).pow(2)
+        return torch.max(value_losses, clipped_losses).mean()
+
     def select_action(self, obs: HeteroData, mask_task: Optional[torch.Tensor] = None, mask_station_matrix: Optional[torch.Tensor] = None, mask_worker: Optional[torch.Tensor] = None, deterministic: bool = False, temperature: float = 1.0, is_eval: bool = False) -> Tuple[Tuple[int, int, List[int]], float, float, Optional[torch.Tensor]]:
         """
         选择动作 (Select Action)。
@@ -108,7 +208,7 @@ class PPOAgent:
             active_policy = self.policy
 
         with torch.no_grad():
-            with torch.amp.autocast(device_type='cuda'):
+            with self.autocast_context():
                 x_dict, global_context = active_policy(obs)
                 
                 # 使用安全的常量 -1e4（防止 FP16 下 -1e9/finfo 极小值在 autocast 期间溢出）
@@ -160,7 +260,7 @@ class PPOAgent:
                 # [N, S] -> [1, S]
                 specific_station_mask = mask_station_matrix[t_idx].unsqueeze(0)
             
-            with torch.amp.autocast(device_type='cuda'):
+            with self.autocast_context():
                 station_embs = x_dict['station'].unsqueeze(0)
                 station_logits = active_policy.station_head(selected_task_emb, station_embs, mask=specific_station_mask if not no_mask else None)
             
@@ -229,7 +329,7 @@ class PPOAgent:
                 if current_worker_mask.all():
                     break
                 
-                with torch.amp.autocast(device_type='cuda'):
+                with self.autocast_context():
                     worker_logits = active_policy.worker_head.forward_choice(selected_task_emb, worker_embs, mask=current_worker_mask, current_team_emb=current_team_emb)
                 
                 if torch.isnan(worker_logits).any():
@@ -289,7 +389,7 @@ class PPOAgent:
             action_logprob = task_logprob + station_logprob + total_worker_logprob
             # 物理隔离 Critic 防止其巨大的 Value Error 梯度捣毁底层共享 GAT 拓扑特征
             # 传入完整的 state (batch_data)，由于处于 with torch.no_grad() 下，此处无需 detach，直接前向提取价值。
-            with torch.amp.autocast(device_type='cuda'):
+            with self.autocast_context():
                 state_value = active_policy.get_value(obs, actor_x_dict_encoded=x_dict)
             
             action_tuple = (t_idx, station_action.item(), team_indices)
@@ -354,7 +454,7 @@ class PPOAgent:
             # 1. 批量打包异构图观测数据并送入 GPU，以 O(1) 复杂度运行 GNN 编码和 Critic 价值网络
             batch_obs = Batch.from_data_list(obs_list).to(self.device)
             
-            with torch.amp.autocast(device_type='cuda'):
+            with self.autocast_context():
                 x_dict_batch, global_context_batch = active_policy(batch_obs)
                 state_values_batch = active_policy.get_value(batch_obs, actor_x_dict_encoded=x_dict_batch)
 
@@ -375,7 +475,7 @@ class PPOAgent:
                 # 2.1 选择工序 (Select Task)
                 # ------------------
                 m_task = mask_task_list[i].to(self.device) if mask_task_list[i] is not None else None
-                with torch.amp.autocast(device_type='cuda'):
+                with self.autocast_context():
                     task_logits = active_policy.task_head(task_embs, global_context_i, mask=m_task if not no_mask else None)
                 
                 if torch.isnan(task_logits).any():
@@ -417,7 +517,7 @@ class PPOAgent:
                 if m_station is not None:
                     specific_station_mask = m_station[t_idx].unsqueeze(0).to(self.device)
                 
-                with torch.amp.autocast(device_type='cuda'):
+                with self.autocast_context():
                     station_embs_i = station_embs.unsqueeze(0) # [1, S, H]
                     station_logits = active_policy.station_head(selected_task_emb, station_embs_i, mask=specific_station_mask if not no_mask else None)
                 
@@ -482,7 +582,7 @@ class PPOAgent:
                     if current_worker_mask.all():
                         break
                     
-                    with torch.amp.autocast(device_type='cuda'):
+                    with self.autocast_context():
                         worker_logits = active_policy.worker_head.forward_choice(selected_task_emb, worker_embs_i, mask=current_worker_mask, current_team_emb=current_team_emb)
                     
                     if torch.isnan(worker_logits).any():
@@ -558,37 +658,28 @@ class PPOAgent:
             metrics: dict, 用于 TensorBoard 记录
         """
         # 1. 计算广义优势估计 (GAE - Generalized Advantage Estimation)
-        rewards = []
-        advantages = []
-        gae = 0
-        
         # 将 rewards 与 values 张量化以进行 GAE 计算
         mem_rewards = memory.rewards
         mem_is_terminals = memory.is_terminals
+        mem_is_truncated = getattr(memory, 'is_truncated', [False] * len(mem_rewards))
         
         # 提取存储在 states 中的 state_values
         # (这需要在 select_action 之后被记录下来，如果没有记录，回退为普通的 MC 回报加基线)
         if hasattr(memory, 'values') and len(memory.values) == len(mem_rewards):
-            mem_values = memory.values
-            next_value = 0 # 终止状态后的 value 为 0
-            
-            for step in reversed(range(len(mem_rewards))):
-                if mem_is_terminals[step]:
-                    next_value = 0
-                    gae = 0
-                
-                delta = mem_rewards[step] + self.gamma * next_value - mem_values[step]
-                gae = delta + self.gamma * self.gae_lambda * gae
-                advantages.insert(0, gae)
-                next_value = mem_values[step]
-                
-            advantages = torch.tensor(advantages, dtype=torch.float32)
-            rewards = advantages + torch.tensor(mem_values, dtype=torch.float32)
+            advantages, rewards = self.compute_gae_returns(
+                rewards=mem_rewards,
+                terminals=mem_is_terminals,
+                values=memory.values,
+                gamma=self.gamma,
+                gae_lambda=self.gae_lambda,
+                truncated=mem_is_truncated,
+            )
         else:
             # Fallback 到 Monte-Carlo + Advantage (如果缺少 Value 记录)
+            rewards = []
             discounted_reward = 0
-            for reward, is_terminal in zip(reversed(mem_rewards), reversed(mem_is_terminals)):
-                if is_terminal:
+            for reward, is_terminal, is_trunc in zip(reversed(mem_rewards), reversed(mem_is_terminals), reversed(mem_is_truncated)):
+                if is_terminal or is_trunc:
                     discounted_reward = 0
                 discounted_reward = reward + (self.gamma * discounted_reward)
                 rewards.insert(0, discounted_reward)
@@ -759,7 +850,7 @@ class PPOAgent:
                     if not hasattr(batch['task'], 'batch'):
                         batch = Batch.from_data_list([batch]).to(self.device)
                 
-                with torch.amp.autocast(device_type='cuda'):
+                with self.autocast_context():
                     # 当前策略的前向传播
                     x_dict, global_context = self.policy(batch)
                     
@@ -880,14 +971,12 @@ class PPOAgent:
                                 
                     total_lp = task_lp + station_lp + team_lp
                     entropy = task_entropy + station_entropy + team_entropy
-                    
-                    # LogProb Clipping, 防止后续的 torch.exp 发生指数散度爆炸
-                    total_lp = torch.clamp(total_lp, min=-20.0, max=2.0)
+                    old_lp = batch.y_logprob.view(-1)
+                    log_ratio, safe_log_ratio, ratios = self.compute_stable_log_ratio_and_ratio(total_lp, old_lp)
                     
                     # --- PPO Loss Calculation ---
                     with torch.no_grad():
-                        log_ratio = total_lp - batch.y_logprob.view(-1)
-                        approx_kl = ((torch.exp(log_ratio) - 1) - log_ratio).mean()
+                        approx_kl = ((ratios - 1) - safe_log_ratio).mean()
                         epoch_kls.append(approx_kl.item())
     
                     # 极简 KL 熔断机制 (Meltdown Protection)
@@ -898,8 +987,6 @@ class PPOAgent:
                         kl_exceeded_count += 1
                         loss_scale = 0.01
     
-                    ratios = torch.exp(total_lp - batch.y_logprob.view(-1))
-                    
                     # Use GAE advantages if available, else batch.y_reward - state_values (MC fallback)
                     b_reward = batch.y_reward.view(-1)
                     b_adv = batch.y_advantage.view(-1) if hasattr(batch, 'y_advantage') else (b_reward - state_values.detach())
@@ -930,8 +1017,14 @@ class PPOAgent:
                     
                     c_pol = configs.c_policy
                     
-                    # 使用标准均方误差（MSE Loss），确保充足梯度拟合，消灭 Value Loss 滞后性
-                    value_loss = c_val * F.mse_loss(state_values, b_reward)
+                    old_values = batch.y_value.view(-1) if hasattr(batch, 'y_value') else None
+                    value_loss_raw = self.compute_value_loss(
+                        state_values=state_values,
+                        returns=b_reward,
+                        old_values=old_values,
+                        clip_range=curr_eps_clip,
+                    )
+                    value_loss = c_val * value_loss_raw
                     
                     # 动态获取当前 batch 中各决策分支的最大动作维度以进行熵归一化
                     max_task_dim = float(task_logits.size(-1))
@@ -987,7 +1080,7 @@ class PPOAgent:
                 # Log Stats (记录原始未缩放的 loss 用于诊断)
                 avg_loss += (loss.item() / max(1e-8, loss_scale)) * self.accumulation_steps
                 avg_policy_loss += policy_loss.item()
-                avg_value_loss += F.mse_loss(state_values, b_reward).item()
+                avg_value_loss += value_loss_raw.item()
                 avg_entropy_loss += entropy.mean().item()
                 avg_task_entropy += task_entropy.mean().item()
                 avg_station_entropy += station_entropy.mean().item()
@@ -1036,6 +1129,8 @@ class PPOAgent:
         mean_abs_err = sum(batch_abs_errors) / len(batch_abs_errors) if batch_abs_errors else 0.0
         mean_adv = sum(batch_adv_means) / len(batch_adv_means) if batch_adv_means else 0.0
         std_adv = sum(batch_adv_stds) / len(batch_adv_stds) if batch_adv_stds else 0.0
+        memory_snapshot = self.get_memory_snapshot()
+        self.clear_device_cache()
         
         metrics = {
             'Loss/Total': avg_loss / total_batches_diagnosed if total_batches_diagnosed > 0 else 0,
@@ -1053,7 +1148,9 @@ class PPOAgent:
             'Critic/Advantage_Std': std_adv,
             'Policy/ApproxKL': mean_kl,
             'Policy/Meltdown_Count': kl_exceeded_count,
-            'Train/LearningRate': self.optimizer.param_groups[0]['lr']
+            'Train/LearningRate': self.optimizer.param_groups[0]['lr'],
+            'Memory/Allocated_GB': memory_snapshot['allocated_gb'],
+            'Memory/Reserved_GB': memory_snapshot['reserved_gb'],
         }
         return metrics
 

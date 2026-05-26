@@ -1,6 +1,6 @@
 """
 异构尺寸数据集跨图溯源测试。
-用 290.csv 和 715.csv（不同工序数量）来验证 rebuild_state_from_snapshot 不会维度崩溃。
+用 283.csv 和 680.csv（不同工序数量）来验证 rebuild_state_from_snapshot 不会维度崩溃。
 确保在多数据集混合训练场景下，状态快照的跨图恢复功能正确。
 """
 import sys, io, os
@@ -18,13 +18,13 @@ def test_heterogeneous_rebuild():
     configs.n_m = 5
 
     print("=" * 60)
-    print("HETEROGENEOUS SIZE TEST: 290.csv + 715.csv")
+    print("HETEROGENEOUS SIZE TEST: 283.csv + 680.csv")
     print("=" * 60)
     
     # 测试用: 直接传两个不同大小的文件到池中
-    env = AirLineEnv_Graph(data_path_or_dir='data/290.csv', seed=42)
+    env = AirLineEnv_Graph(data_path_or_dir='data/283.csv', seed=42)
     # 手动追加第二个数据集
-    env._load_and_build_context('data/715.csv')
+    env._load_and_build_context('data/680.csv')
     print(f"  Pool size: {len(env.dataset_pool)}")
     for i, ctx in enumerate(env.dataset_pool):
         print(f"  [{i}] {ctx['file_path']} -> {ctx['num_tasks']} tasks")

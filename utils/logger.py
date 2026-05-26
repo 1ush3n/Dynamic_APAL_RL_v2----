@@ -1,16 +1,16 @@
-import os
 import time
 import logging
 import pandas as pd
 from datetime import datetime
+from pathlib import Path
 
 def init_logger(args, experiment_name):
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    data_basename = os.path.splitext(os.path.basename(getattr(args, 'data_path', 'default')))[0]
-    exp_dir = os.path.join(getattr(args, 'result_dir', 'results'), f"{experiment_name}_{data_basename}_{timestamp}")
-    os.makedirs(exp_dir, exist_ok=True)
+    data_basename = Path(getattr(args, 'data_path', 'default')).stem
+    exp_dir = Path(getattr(args, 'result_dir', 'results')) / f"{experiment_name}_{data_basename}_{timestamp}"
+    exp_dir.mkdir(parents=True, exist_ok=True)
     
-    log_file = os.path.join(exp_dir, f"{experiment_name}.log")
+    log_file = exp_dir / f"{experiment_name}.log"
     logger = logging.getLogger(experiment_name)
     logger.setLevel(logging.INFO)
     logger.handlers.clear()
