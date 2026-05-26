@@ -166,6 +166,15 @@ class AirLineEnv_Graph(gym.Env):
         ctx['max_allowed_stations'] = self.max_allowed_stations
         ctx['is_critical'] = self.is_critical
         
+        # 预计算全量 can_do 边索引（基于 full_worker_skill_matrix，不依赖 reset 采样）
+        n_w_full = self.full_worker_skill_matrix.shape[0]
+        n_t_full = self.num_tasks
+        w_all = torch.arange(n_w_full).repeat_interleave(n_t_full)
+        t_all = torch.arange(n_t_full).repeat(n_w_full)
+        skills_col = self.task_static_feat[:, 1].squeeze().long()
+        has_skill = self.full_worker_skill_matrix[w_all, skills_col[t_all]] == 1.0
+        ctx['full_can_do_edge_index'] = torch.stack([w_all[has_skill], t_all[has_skill]])
+        
     def init_hetero_data(self):
         """
         初始化异构图的静态特征 (Task, Worker)。
@@ -1055,7 +1064,7 @@ class AirLineEnv_Graph(gym.Env):
         return data
 
     def get_state_snapshot(self):
-        """生成状态轻量级切片以存入 Buffer。"""
+        """生成状态轻量级切片以存入 Buffer。不包含 can_do_edge_index（从 ctx 缓存读取）。"""
         return {
             'task_status': self.task_status.copy(),
             'worker_free_time': self.worker_free_time.copy(),
@@ -1063,9 +1072,8 @@ class AirLineEnv_Graph(gym.Env):
             'station_loads': self.station_loads.copy(),
             'station_wall_clock': self.station_wall_clock.copy(),
             'current_time': self.current_time,
-            'assigned_tasks': copy.deepcopy(self.assigned_tasks),
+            'assigned_tasks': list(self.assigned_tasks),
             'base_worker_x': self.base_worker_x.clone(),
-            'can_do_edge_index': self.obs_data['worker', 'can_do', 'task'].edge_index.clone(),
             'dataset_idx': getattr(self, 'active_dataset_idx', 0),
             # [Dynamic Events] 保存新增状态变量
             'station_available_slots': self.station_available_slots.copy(),
@@ -1130,7 +1138,12 @@ class AirLineEnv_Graph(gym.Env):
             worker_x[w, 21] = fatigue_f
             
         data['worker'].x = worker_x
-        data['worker', 'can_do', 'task'].edge_index = snapshot['can_do_edge_index'].clone()
+        if 'can_do_edge_index' in snapshot:
+            data['worker', 'can_do', 'task'].edge_index = snapshot['can_do_edge_index'].clone()
+        else:
+            full_ce = ctx['full_can_do_edge_index']
+            mask = full_ce[0] < snap_num_workers
+            data['worker', 'can_do', 'task'].edge_index = full_ce[:, mask].clone()
         
         station_x = ctx['base_station_x'].clone()
         station_x[:, 0] = torch.tensor(snapshot['station_loads'], dtype=torch.float) / max(1.0, ctx['ideal_station_load'])

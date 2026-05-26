@@ -1,10 +1,11 @@
 import os
-# 修复 Linux 环境变量 OMP_NUM_THREADS 非法值导致的 libgomp 报错，同时降低多进程上下文切换开销
 omp_threads = os.environ.get("OMP_NUM_THREADS", "")
-try:
-    int(omp_threads)
-except ValueError:
-    os.environ["OMP_NUM_THREADS"] = "1"
+if omp_threads:
+    try:
+        if int(omp_threads) <= 0:
+            os.environ["OMP_NUM_THREADS"] = "1"
+    except ValueError:
+        os.environ["OMP_NUM_THREADS"] = "1"
 
 import time
 import sys
@@ -321,10 +322,19 @@ def train(args):
         print(f"训练图纸池 (Dataset Pool): {train_dir}")
         
         num_envs = getattr(configs, 'num_envs', 4) # DPPO 并行数量
-        print(f"初始化 DPPO 向量化环境，并行数量: {num_envs}")
+        import platform
+        plat = platform.system()
+        if plat == "Linux":
+            num_envs = configs.num_envs_linux
+        elif plat == "Windows":
+            num_envs = configs.num_envs_windows
+        start_method = getattr(configs, 'vector_env_start_method', 'auto')
+        if start_method == "auto":
+            start_method = "forkserver" if plat == "Linux" else "spawn"
+        print(f"初始化 DPPO 向量化环境，并行数量: {num_envs} (平台: {plat}, start_method: {start_method})")
         from utils.vector_env import EnvCreator
         make_env = EnvCreator(str(train_dir), seed_offset=42)
-        vec_env = VectorEnv(make_env, num_envs=num_envs)
+        vec_env = VectorEnv(make_env, num_envs=num_envs, start_method=start_method)
         env = vec_env.envs[0] # 保留一个env引用用于 fallback 和 属性查询
         
         # [Validation] 验证环境：绑定单一的稳定基准图，防止评估基准浮动
@@ -434,6 +444,10 @@ def train(args):
         eval_freq = configs.eval_freq
         
         print(f"开始 DPPO Episode 循环 (Max: {max_episodes}, Envs: {num_envs})...")
+        use_fast_path = getattr(configs, 'use_rollout_snapshot_fastpath', True)
+        use_profiler = getattr(configs, 'enable_rollout_profiler', False)
+        print(f"Rollout 加速: fast_snapshot={use_fast_path}, profiler={use_profiler}, "
+              f"shadow_mask_verify={getattr(configs, 'enable_shadow_mask_verification', False)}")
         
         for ep in range(start_episode, configs.max_episodes + 1):
             
@@ -459,20 +473,42 @@ def train(args):
             
             max_steps = max([e.num_tasks for e in vec_env.envs]) * 2 
             
+            prof_mask_cum = prof_select_cum = prof_snapshot_cum = prof_step_cum = 0.0
+            prof_deadlock_cum = 0.0
+            prof_step_count = 0
+            
+            prof_ep_t0 = time.perf_counter() if use_profiler else 0.0
+            
             for t in range(max_steps):
                 if all(dones):
                     break
+                
+                prof_mask_t0 = time.perf_counter() if use_profiler else 0.0
                     
-                masks_list = vec_env.get_masks_all()
+                rollout_snapshots = None
+                if use_fast_path:
+                    masks_list, rollout_snapshots = vec_env.get_masks_and_snapshots_all()
+                else:
+                    masks_list = vec_env.get_masks_all()
+                
+                if use_profiler:
+                    prof_mask_cum += time.perf_counter() - prof_mask_t0
                 active_indices = [i for i, d in enumerate(dones) if not d]
                 
                 # Check deadlocks
+                prof_dead_t0 = time.perf_counter() if use_profiler else 0.0
                 for i in active_indices:
                     t_mask, s_mask, w_mask = masks_list[i]
                     if t_mask.all():
                         if vec_env.envs[i].try_wait_for_resources():
-                            states[i] = refresh_env_observation(vec_env.envs[i])
-                            masks_list[i] = vec_env.envs[i].get_masks()
+                            if use_fast_path:
+                                masks_list[i], wait_snapshot = vec_env.envs[i].get_rollout_state()
+                                states[i] = vec_env.envs[i].rebuild_state_from_snapshot(wait_snapshot)
+                                if rollout_snapshots is not None:
+                                    rollout_snapshots[i] = wait_snapshot
+                            else:
+                                states[i] = refresh_env_observation(vec_env.envs[i])
+                                masks_list[i] = vec_env.envs[i].get_masks()
                             continue
                         
                         dynamic_penalty = configs.deadlock_penalty_constant
@@ -486,6 +522,8 @@ def train(args):
                         # 记录死锁惩罚与状态
                         ep_deadlock_penalties[i] += reward
                         ep_is_deadlock[i] = True
+                if use_profiler:
+                    prof_deadlock_cum += time.perf_counter() - prof_dead_t0
                         
                 active_indices = [i for i, d in enumerate(dones) if not d]
                 if not active_indices:
@@ -499,6 +537,7 @@ def train(args):
                 active_mask_station = [masks_list[i][1] for i in active_indices]
                 active_mask_worker = [masks_list[i][2] for i in active_indices]
                 
+                prof_select_t0 = time.perf_counter() if use_profiler else 0.0
                 batch_results = agent.select_actions_batch(
                     obs_list=active_obs,
                     mask_task_list=active_mask_task,
@@ -508,17 +547,26 @@ def train(args):
                     temperature=current_temp,
                     is_eval=False
                 )
+                if use_profiler:
+                    prof_select_cum += time.perf_counter() - prof_select_t0
                 
+                if use_profiler:
+                    _pst0 = time.perf_counter()
                 for idx, i in enumerate(active_indices):
                     action, logprob, val, specific_station_mask, is_invalid = batch_results[idx]
                     t_mask, s_mask, w_mask = masks_list[i]
+                    state_snapshot = (
+                        rollout_snapshots[i]
+                        if use_fast_path and rollout_snapshots is not None
+                        else vec_env.envs[i].get_state_snapshot()
+                    )
                     
                     if configs.ablation_no_mask and is_invalid:
                          dynamic_penalty = configs.deadlock_penalty_constant
                          reward = -dynamic_penalty * configs.r_coef_makespan * configs.reward_scale 
                          dones[i] = True      
                          
-                         env_memories[i].states.append(vec_env.envs[i].get_state_snapshot()) 
+                         env_memories[i].states.append(state_snapshot) 
                          env_memories[i].actions.append(action)
                          lp_tensor = torch.tensor(logprob).to(device) if not isinstance(logprob, torch.Tensor) else logprob
                          env_memories[i].logprobs.append(lp_tensor)
@@ -537,16 +585,29 @@ def train(args):
                     else:
                          actions[i] = action
                          
-                         env_memories[i].states.append(vec_env.envs[i].get_state_snapshot()) 
+                         env_memories[i].states.append(state_snapshot) 
                          env_memories[i].actions.append(action)
                          lp_tensor = torch.tensor(logprob).to(device) if not isinstance(logprob, torch.Tensor) else logprob
                          env_memories[i].logprobs.append(lp_tensor)
                          env_memories[i].masks.append((t_mask, s_mask, w_mask))
                          val_tensor = torch.tensor(val).to(device) if not isinstance(val, torch.Tensor) else val
                          env_memories[i].values.append(val_tensor)
+                if use_profiler:
+                    prof_snapshot_cum += time.perf_counter() - _pst0
                 
                 # Parallel Step
-                next_states, step_rewards, step_dones, infos = vec_env.step_all(actions)
+                prof_step_t0 = time.perf_counter() if use_profiler else 0.0
+                if use_fast_path:
+                    next_snapshots, step_rewards, step_dones, infos = vec_env.step_snapshot_all(actions)
+                    next_states = list(states)
+                    for i in active_indices:
+                        if actions[i] is not None:
+                            next_states[i] = vec_env.envs[i].rebuild_state_from_snapshot(next_snapshots[i])
+                else:
+                    next_states, step_rewards, step_dones, infos = vec_env.step_all(actions)
+                if use_profiler:
+                    prof_step_cum += time.perf_counter() - prof_step_t0
+                    prof_step_count += 1
                 
                 for i in active_indices:
                     if actions[i] is not None:
@@ -596,6 +657,38 @@ def train(args):
             
             status_strs = ["DEADLOCK" if len(vec_env.envs[i].assigned_tasks) < vec_env.envs[i].num_tasks else "COMPLETED" for i in range(num_envs)]
             print(f"Episode {ep} | Avg Reward: {avg_reward:.2f} | Avg Makespan: {avg_makespan:.1f} | Statuses: {status_strs}")
+            
+            # Rollout Profiler: 累计计时 + 平均 + 吞吐量
+            if use_profiler and prof_step_count > 0:
+                prof_ep_total = time.perf_counter() - prof_ep_t0
+                n = prof_step_count
+                mask_ms    = (prof_mask_cum / n) * 1000
+                deadlock_ms = (prof_deadlock_cum / n) * 1000
+                select_ms  = (prof_select_cum / n) * 1000
+                snapshot_ms = (prof_snapshot_cum / n) * 1000
+                step_ms    = (prof_step_cum / n) * 1000
+                total_per_step_ms = mask_ms + deadlock_ms + select_ms + snapshot_ms + step_ms
+                steps_per_sec = n / max(prof_ep_total, 1e-6)
+                
+                if ep % configs.rollout_profile_interval == 0:
+                    writer.add_scalar('Rollout/EpisodeTotal_s', prof_ep_total, ep)
+                    writer.add_scalar('Rollout/Mask_ms', mask_ms, ep)
+                    writer.add_scalar('Rollout/DeadlockCheck_ms', deadlock_ms, ep)
+                    writer.add_scalar('Rollout/Select_ms', select_ms, ep)
+                    writer.add_scalar('Rollout/Snapshot_ms', snapshot_ms, ep)
+                    writer.add_scalar('Rollout/Step_ms', step_ms, ep)
+                    writer.add_scalar('Rollout/TotalPerStep_ms', total_per_step_ms, ep)
+                    writer.add_scalar('Rollout/EnvStepsPerSec', steps_per_sec, ep)
+                    writer.add_scalar('Rollout/StepsPerEpisode', n, ep)
+                    writer.add_scalar('Rollout/FastPathEnabled', 1.0 if use_fast_path else 0.0, ep)
+                    if hasattr(torch.cuda, 'memory_allocated'):
+                        writer.add_scalar('Rollout/GPUAllocatedGB', torch.cuda.memory_allocated() / 1e9, ep)
+                    
+                    print(f"  ⏱️ Profiler (ep{ep}): Total={prof_ep_total:.1f}s | "
+                          f"Steps={n} | Steps/s={steps_per_sec:.1f} | "
+                          f"PerStep: Mask={mask_ms:.1f}ms Deadlock={deadlock_ms:.1f}ms "
+                          f"Select={select_ms:.1f}ms Snap={snapshot_ms:.1f}ms Step={step_ms:.1f}ms")
+            
             
             # Combine memories
             for i in range(num_envs):
@@ -798,10 +891,11 @@ def train(args):
 if __name__ == "__main__":
     import multiprocessing as mp
     mp.freeze_support()
-    try:
-        mp.set_start_method('spawn', force=True)
-    except RuntimeError:
-        pass
+    if sys.platform == "win32":
+        try:
+            mp.set_start_method('spawn', force=True)
+        except RuntimeError:
+            pass
         
     from args_parser import get_base_parser
     parser = get_base_parser()

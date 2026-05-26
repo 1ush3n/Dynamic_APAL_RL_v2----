@@ -89,6 +89,38 @@ def _worker(conn, make_env_fn: Callable[[int], Any], index: int):
                 masks = env.get_masks()
                 conn.send(("OK", masks))
                 
+            elif cmd == 'get_rollout_state':
+                masks = env.get_masks()
+                snap = env.get_state_snapshot()
+                dynamic_info = {
+                    'station_wall_clock': getattr(env, 'station_wall_clock', None),
+                    'assigned_tasks': getattr(env, 'assigned_tasks', None),
+                    'task_status': getattr(env, 'task_status', None),
+                    'current_time': getattr(env, 'current_time', 0.0),
+                }
+                conn.send(("OK", (masks, snap, dynamic_info)))
+                
+            elif cmd == 'step_snapshot':
+                if data is None:
+                    snap = env.get_state_snapshot()
+                    conn.send(("OK", (snap, 0.0, True, {})))
+                else:
+                    old_skip_obs = getattr(env, 'skip_obs_building', False)
+                    try:
+                        env.skip_obs_building = True
+                        _, reward, done, info = env.step(data)
+                    finally:
+                        env.skip_obs_building = old_skip_obs
+                    snap = env.get_state_snapshot()
+                    dynamic_info = {
+                        'station_wall_clock': getattr(env, 'station_wall_clock', None),
+                        'assigned_tasks': getattr(env, 'assigned_tasks', None),
+                        'task_status': getattr(env, 'task_status', None),
+                        'current_time': getattr(env, 'current_time', 0.0),
+                    }
+                    info['dynamic_info'] = dynamic_info
+                    conn.send(("OK", (snap, reward, done, info)))
+                
             elif cmd == 'try_wait_for_resources':
                 res = env.try_wait_for_resources()
                 dynamic_info = {
@@ -205,6 +237,28 @@ class EnvProxy:
         else:
             raise val
 
+    def get_rollout_state(self):
+        self._conn.send(('get_rollout_state', None))
+        status, val = self._conn.recv()
+        if status == "OK":
+            masks, snap, dynamic_info = val
+            self.update_dynamic_properties(dynamic_info)
+            return masks, snap
+        else:
+            raise val
+
+    def step_snapshot(self, action: Any):
+        self._conn.send(('step_snapshot', action))
+        status, val = self._conn.recv()
+        if status == "OK":
+            snap, reward, done, info = val
+            if 'dynamic_info' in info:
+                self.update_dynamic_properties(info['dynamic_info'])
+                del info['dynamic_info']
+            return snap, reward, done, info
+        else:
+            raise val
+
     def try_wait_for_resources(self) -> bool:
         self._conn.send(('try_wait_for_resources', None))
         status, val = self._conn.recv()
@@ -299,7 +353,12 @@ class EnvProxy:
             worker_x[w, 21] = fatigue_f
             
         data['worker'].x = worker_x
-        data['worker', 'can_do', 'task'].edge_index = snapshot['can_do_edge_index'].clone()
+        if 'can_do_edge_index' in snapshot:
+            data['worker', 'can_do', 'task'].edge_index = snapshot['can_do_edge_index'].clone()
+        else:
+            full_ce = ctx['full_can_do_edge_index']
+            mask = full_ce[0] < snap_num_workers
+            data['worker', 'can_do', 'task'].edge_index = full_ce[:, mask].clone()
         
         # 3. 重建站位特征
         num_stations = len(snapshot['station_loads'])
@@ -381,17 +440,25 @@ class VectorEnv:
     多进程向量化环境封装器 (Subprocess Vectorized Environment Wrapper)。
     利用多进程双向管道实现 CPU 并行步进，以最大化 Ryzen 9 7945HX 多核 CPU 的并行优势。
     """
-    def __init__(self, make_env_fn: Callable[[int], Any], num_envs: int = 4, max_workers: Any = None):
+    def __init__(
+        self,
+        make_env_fn: Callable[[int], Any],
+        num_envs: int = 4,
+        max_workers: Any = None,
+        start_method: Optional[str] = None,
+    ):
         self.num_envs = num_envs
         self.closed = False
+        self.start_method = start_method
+        self._mp_ctx = mp.get_context(start_method) if start_method else mp.get_context()
         
         # 创建双向管道
-        self.parent_conns, self.child_conns = zip(*[mp.Pipe() for _ in range(num_envs)])
+        self.parent_conns, self.child_conns = zip(*[self._mp_ctx.Pipe() for _ in range(num_envs)])
         
         # 启动守护子进程
         self.processes = []
         for i in range(num_envs):
-            p = mp.Process(target=_worker, args=(self.child_conns[i], make_env_fn, i), daemon=True)
+            p = self._mp_ctx.Process(target=_worker, args=(self.child_conns[i], make_env_fn, i), daemon=True)
             self.processes.append(p)
             p.start()
             
@@ -447,6 +514,29 @@ class VectorEnv:
         infos = [r[3] for r in results]
         return next_states, rewards, dones, infos
 
+    def step_snapshot_all(self, actions: List[Any]) -> Tuple[List[dict], List[float], List[bool], List[dict]]:
+        """异步步进并返回轻量 snapshot，主进程本地 rebuild 以消除 HeteroData 跨进程序列化开销"""
+        for i in range(self.num_envs):
+            self.parent_conns[i].send(('step_snapshot', actions[i]))
+                
+        results = []
+        for i in range(self.num_envs):
+            status, val = self.parent_conns[i].recv()
+            if status == "OK":
+                snap, reward, done, info = val
+                if 'dynamic_info' in info:
+                    self.envs[i].update_dynamic_properties(info['dynamic_info'])
+                    del info['dynamic_info']
+                results.append((snap, reward, done, info))
+            else:
+                raise val
+                
+        snapshots = [r[0] for r in results]
+        rewards = [r[1] for r in results]
+        dones = [r[2] for r in results]
+        infos = [r[3] for r in results]
+        return snapshots, rewards, dones, infos
+
     def get_masks_all(self) -> List[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
         """异步收集各进程环境的动作空间掩码"""
         for i in range(self.num_envs):
@@ -460,6 +550,24 @@ class VectorEnv:
             else:
                 raise val
         return results
+
+    def get_masks_and_snapshots_all(self):
+        """合并 IPC：一次命令返回 masks + snapshot + dynamic_info，替代 get_masks_all() + 逐环境 get_state_snapshot()"""
+        for i in range(self.num_envs):
+            self.parent_conns[i].send(('get_rollout_state', None))
+        
+        masks_list = []
+        snapshots = []
+        for i in range(self.num_envs):
+            status, val = self.parent_conns[i].recv()
+            if status == "OK":
+                masks, snap, dynamic_info = val
+                self.envs[i].update_dynamic_properties(dynamic_info)
+                masks_list.append(masks)
+                snapshots.append(snap)
+            else:
+                raise val
+        return masks_list, snapshots
 
     def try_wait_for_resources_all(self) -> List[bool]:
         """异步收集并推送时间推移操作"""

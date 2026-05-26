@@ -108,8 +108,16 @@ class Config:
     max_worker_queue_ratio: float = 10.0     # 允许工人最大排队时间比例（排队时间 / 平均任务工时）
     use_shared_trunk: bool = False           # 是否开启共享 Actor/Critic 图表征网络骨干
     use_gradient_checkpointing: bool = False  # 是否开启图注意力编码层梯度检查点
-    enable_shadow_mask_verification: bool = True  # 是否开启动作掩码矩阵向量化与旧版循环的双向影子比对校验
+    enable_shadow_mask_verification: bool = False  # [Rollout加速] 训练默认关闭影子比对；测试中临时覆写为 True
     use_compile: bool = False                # 是否开启图编译加速 (torch.compile, 需 Linux+Triton)
+    
+    # ------------------
+    # Rollout 前向采样加速 (Rollout Fast Path)
+    # ------------------
+    use_rollout_snapshot_fastpath: bool = True  # 是否启用轻量 snapshot + 主进程本地 rebuild 替代跨进程传输完整 HeteroData
+    enable_rollout_profiler: bool = True        # 是否开启 Rollout 计时分析器
+    rollout_profile_interval: int = 10           # 每 N 个 episode 记录一次性能指标到 TensorBoard
+    rollout_profile_cuda_sync: bool = False      # Profiler 中是否强制 CUDA 同步计时（训练时关闭以免拖慢速度）
     
     c_entropy: float = 0.0001                
     c_entropy_end: float = 0.00001            
@@ -142,9 +150,16 @@ class Config:
     seed: int = 42                         
     
     # ------------------
-    # 日志与监控 (Logging)
+    # 平台并行策略 (Platform Parallelism)
     # ------------------
     import platform
+    num_envs_linux: int = 8                 # Linux 服务器默认并行环境数
+    num_envs_windows: int = 2               # Windows 本机默认并行环境数（低显存）
+    vector_env_start_method: str = "auto"   # 多进程启动方式: "auto" / "spawn" / "forkserver"
+
+    # ------------------
+    # 日志与监控 (Logging)
+    # ------------------
     log_dir: str = "/root/tf-logs" if platform.system() == "Linux" else "tf-logs"
     
     # 报告生成 (Report Generation)

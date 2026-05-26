@@ -12,6 +12,7 @@ import multiprocessing as mp
 import sys
 from pathlib import Path
 
+import numpy as np
 import pytest
 import torch
 
@@ -105,3 +106,99 @@ def test_vector_env_two_process_lifecycle_low_memory() -> None:
     assert after_children <= before_children, (
         f"VectorEnv close 后仍有多余子进程: before={before_children}, after={after_children}"
     )
+
+
+def _assert_masks_equal(left, right) -> None:
+    for l_mask, r_mask in zip(left, right):
+        assert torch.equal(l_mask, r_mask)
+
+
+def _assert_snapshot_core_equal(left: dict, right: dict) -> None:
+    for key in (
+        "task_status",
+        "worker_free_time",
+        "worker_locks",
+        "station_loads",
+        "station_wall_clock",
+    ):
+        np.testing.assert_allclose(left[key], right[key])
+    assert left["current_time"] == right["current_time"]
+    assert left["assigned_tasks"] == right["assigned_tasks"]
+    assert left["dataset_idx"] == right["dataset_idx"]
+
+
+def test_vector_env_fast_rollout_state_matches_legacy_snapshot() -> None:
+    seed_everything(43)
+    overrides = {
+        "n_w": 40,
+        "n_m": 5,
+        "max_slots_per_station": 3,
+        "randomize_durations": False,
+        "enable_dynamic_events": False,
+        "enable_station_breakdown": False,
+        "enable_material_delay": False,
+    }
+
+    vec_env = None
+    with temporary_config(configs, overrides):
+        make_env = EnvCreator(str(PROJECT_ROOT / "data" / "283.csv"), seed_offset=300)
+        vec_env = VectorEnv(make_env, num_envs=2)
+        try:
+            vec_env.reset_all(randomize_duration=False, randomize_workers=False)
+
+            legacy_masks = vec_env.get_masks_all()
+            legacy_snapshots = vec_env.get_state_snapshot_all()
+            fast_masks, fast_snapshots = vec_env.get_masks_and_snapshots_all()
+
+            for old_masks, new_masks in zip(legacy_masks, fast_masks):
+                _assert_masks_equal(old_masks, new_masks)
+            for old_snapshot, new_snapshot in zip(legacy_snapshots, fast_snapshots):
+                _assert_snapshot_core_equal(old_snapshot, new_snapshot)
+
+            for proxy, snapshot in zip(vec_env.envs, fast_snapshots):
+                rebuilt = proxy.rebuild_state_from_snapshot(snapshot)
+                assert rebuilt["task"].x.shape[0] == proxy.num_tasks
+                assert rebuilt["station"].x.shape[0] == configs.n_m
+                assert rebuilt["worker"].x.shape[0] == len(snapshot["worker_free_time"])
+        finally:
+            if vec_env is not None:
+                vec_env.close()
+
+
+def test_vector_env_step_snapshot_rebuild_shapes_low_memory() -> None:
+    seed_everything(44)
+    overrides = {
+        "n_w": 40,
+        "n_m": 5,
+        "max_slots_per_station": 3,
+        "randomize_durations": False,
+        "enable_dynamic_events": False,
+        "enable_station_breakdown": False,
+        "enable_material_delay": False,
+    }
+
+    vec_env = None
+    with temporary_config(configs, overrides):
+        make_env = EnvCreator(str(PROJECT_ROOT / "data" / "283.csv"), seed_offset=400)
+        vec_env = VectorEnv(make_env, num_envs=2)
+        try:
+            obs_list = vec_env.reset_all(randomize_duration=False, randomize_workers=False)
+            masks_list, start_snapshots = vec_env.get_masks_and_snapshots_all()
+            actions = _pick_simple_actions(obs_list, masks_list)
+
+            next_snapshots, rewards, dones, infos = vec_env.step_snapshot_all(actions)
+
+            assert len(next_snapshots) == 2
+            assert len(rewards) == 2
+            assert len(dones) == 2
+            assert all(isinstance(info, dict) for info in infos)
+
+            for proxy, start_snapshot, next_snapshot in zip(vec_env.envs, start_snapshots, next_snapshots):
+                rebuilt = proxy.rebuild_state_from_snapshot(next_snapshot)
+                assert rebuilt["task"].x.shape[0] == proxy.num_tasks
+                assert rebuilt["station"].x.shape[0] == configs.n_m
+                assert rebuilt["worker"].x.shape[0] == len(next_snapshot["worker_free_time"])
+                assert next_snapshot["current_time"] >= start_snapshot["current_time"]
+        finally:
+            if vec_env is not None:
+                vec_env.close()
