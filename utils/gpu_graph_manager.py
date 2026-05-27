@@ -16,6 +16,8 @@ class GPUBatchGraphManager:
         self.templates = {}
         
     def get_batch_template(self, env: Any, batch_size: int, dataset_idx: int):
+        if batch_size <= 0:
+            raise ValueError("GPU Batch 模板的 batch_size 必须大于 0")
         key = (dataset_idx, batch_size)
         if key not in self.templates:
             ctx = env.dataset_pool[dataset_idx]
@@ -27,10 +29,54 @@ class GPUBatchGraphManager:
             self.templates[key] = batch_temp
         return self.templates[key]
 
+    def _ensure_batch_vectors(
+        self,
+        batch: Batch,
+        *,
+        batch_size: int,
+        num_tasks: int,
+        num_workers: int,
+        num_stations: int,
+    ) -> Batch:
+        """确保 GPU 原地重建后的异构 Batch 带有 PyG 节点 batch 向量。"""
+        specs = {
+            'task': num_tasks,
+            'worker': num_workers,
+            'station': num_stations,
+        }
+        for node_type, nodes_per_graph in specs.items():
+            storage = batch[node_type]
+            expected_nodes = batch_size * nodes_per_graph
+            actual_nodes = int(storage.x.size(0))
+            if actual_nodes != expected_nodes:
+                raise ValueError(
+                    f"{node_type}.x 节点数与 batch 推断不一致: "
+                    f"{actual_nodes} != {batch_size} * {nodes_per_graph}"
+                )
+            if not hasattr(storage, 'batch') or storage.batch is None or storage.batch.numel() != actual_nodes:
+                storage.batch = torch.arange(batch_size, device=self.device, dtype=torch.long).repeat_interleave(nodes_per_graph)
+        return batch
+
     def batched_rebuild_on_gpu(self, snapshots: list, env: Any):
         """
         核心全张量化 GPU 原地特征覆写与动态边装配算法。
         """
+        if not snapshots:
+            raise ValueError("GPU Batch 重建收到空 snapshots")
+        required_keys = (
+            'worker_free_time',
+            'base_worker_x',
+            'current_time',
+            'task_status',
+            'worker_locks',
+            'station_loads',
+            'assigned_tasks',
+        )
+        for idx, snap in enumerate(snapshots):
+            missing = [key for key in required_keys if key not in snap]
+            if missing:
+                raise KeyError(f"snapshot[{idx}] 缺少 GPU Batch 重建必需字段: {missing}")
+
         batch_size = len(snapshots)
         dataset_idx = snapshots[0].get('dataset_idx', 0)
         ctx = env.dataset_pool[dataset_idx]
@@ -98,7 +144,10 @@ class GPUBatchGraphManager:
             station_slots.append(allowed_slots)
             
             # can_do 边偏移与收集
-            snap_can_do = snap['can_do_edge_index']
+            snap_can_do = snap.get('can_do_edge_index')
+            if snap_can_do is None:
+                full_can_do = ctx['full_can_do_edge_index']
+                snap_can_do = full_can_do[:, full_can_do[0] < num_workers]
             if isinstance(snap_can_do, np.ndarray):
                 snap_can_do_t = torch.from_numpy(snap_can_do)
             else:
@@ -229,5 +278,14 @@ class GPUBatchGraphManager:
             torch.cat(can_do_src, dim=0),
             torch.cat(can_do_dst, dim=0)
         ], dim=0).to(t_device)
+        batch_template = self._ensure_batch_vectors(
+            batch_template,
+            batch_size=batch_size,
+            num_tasks=num_tasks,
+            num_workers=num_workers,
+            num_stations=num_stations,
+        )
         
+        if batch_template is None:
+            raise RuntimeError("GPU Batch 重建内部错误：Batch 模板为 None")
         return batch_template

@@ -1,6 +1,8 @@
 
 from dataclasses import dataclass, field
 import os
+from pathlib import Path
+from typing import Any, Mapping
 
 @dataclass
 class Config:
@@ -27,7 +29,10 @@ class Config:
     num_gat_layers: int = 5              # GAT 层数 (Message Passing Depth)
     num_heads: int = 4                   # 多头注意力头数 (Attention Heads)
     use_leaky_relu: bool = True          # [新增] 是否在深层网络和Critic中使用 LeakyReLU 以防止梯度消失/ReLU死亡
-    use_layer_norm: bool = False          # [新增] 是否在特征嵌入和GAT中使用 LayerNorm (关闭可能有助于保留绝对尺度差异)
+    use_layer_norm: bool = False          # 兼容旧配置：不再直接控制所有 LayerNorm
+    use_input_layer_norm: bool = True     # 输入嵌入层保持 LayerNorm，稳定异构原始特征尺度
+    use_gat_layer_norm: bool = False      # GAT 消息传递层默认关闭 LayerNorm，保留 APAL 绝对时间/负载尺度
+    use_head_layer_norm: bool = False     # 策略头与价值头 MLP 默认关闭 LayerNorm，避免改变旧版 head 输出尺度
     
     task_feat_dim: int = 18              # Task Node Input Features (17 -> 18, 新增物料等待时间)
     worker_feat_dim: int = 22            # Worker Node Input Features (21 -> 22, 新增疲劳系数)
@@ -84,9 +89,12 @@ class Config:
     # ------------------
     num_envs: int = 4                      # DPPO 并行环境数量
     lr: float = 5e-5                       # 初始学习率
+    actor_lr_multiplier: float = 0.5       # Actor 参数学习率倍率，用于放缓策略塌缩
+    critic_lr_multiplier: float = 1.0      # Critic 参数学习率倍率，保持价值函数跟踪速度
     gamma: float = 0.999                   # 折扣因子
     k_epochs: int = 2                      # 每次更新循环次数
     eps_clip: float = 0.2                  # PPO Clip阈值
+    eps_clip_end: float = 0.10             # PPO Clip 衰减下界，避免后期过早收窄到 0.05
     clip_v_grad_norm: float = 0.05          # 保护 Value Network 梯度的防破甲护盾
     batch_size: int = 32                    # 严防爆显存
     r_coef_std: float = 0.5                # 解决坍缩效应
@@ -100,6 +108,9 @@ class Config:
     deadlock_penalty_multiplier: float = 1.5 # 死锁惩罚项 (相对于理想总完工时间的倍数)
     deadlock_penalty_constant: float = 50.0  # 恒定且温和的死锁罚分常数，不随图纸大小发生海啸式抖动
     reward_scale: float = 0.005            # 全局奖励缩放乘数
+    enable_resource_wait_penalty: bool = False  # 默认只记录等待/空闲诊断，不直接改变奖励
+    r_coef_wait: float = 0.05               # 等待惩罚候选系数：团队/站位等待时间 / 平均工时
+    r_coef_idle: float = 0.02               # 空闲惩罚候选系数：可执行任务存在时的工人空闲率
     
     use_dense_progress_reward: bool = False  # 是否启用密集进度引导奖励
     r_coef_progress: float = 2.0            # 密集进度奖励的系数
@@ -119,9 +130,9 @@ class Config:
     rollout_profile_interval: int = 10           # 每 N 个 episode 记录一次性能指标到 TensorBoard
     rollout_profile_cuda_sync: bool = False      # Profiler 中是否强制 CUDA 同步计时（训练时关闭以免拖慢速度）
     
-    c_entropy: float = 0.0001                
-    c_entropy_end: float = 0.00001            
-    entropy_decay_episodes: int = 100   
+    c_entropy: float = 0.0002                
+    c_entropy_end: float = 0.00005            
+    entropy_decay_episodes: int = 300   
     accumulation_steps: int = 16       
     gae_lambda: float = 0.9               
     
@@ -161,6 +172,9 @@ class Config:
     # 日志与监控 (Logging)
     # ------------------
     log_dir: str = "/root/tf-logs" if platform.system() == "Linux" else "tf-logs"
+    experiment_name: str = "default"
+    checkpoint_root: str = "checkpoints"
+    config_paths: tuple[str, ...] = field(default_factory=tuple)
     
     # 报告生成 (Report Generation)
     generate_report_every_episodes: int = 100
@@ -172,6 +186,142 @@ class Config:
             if hasattr(self, k):
                 setattr(self, k, v)
 
+    def to_flat_dict(self) -> dict:
+        """导出当前扁平配置，便于调试和测试。"""
+        return dict(self.__dict__)
+
+
+def _flatten_config_tree(data: Mapping[str, Any], prefix: str = "") -> dict:
+    """将分层 YAML 配置压平为当前 Config 兼容的键值对。"""
+    flat = {}
+    for key, value in data.items():
+        if isinstance(value, Mapping):
+            flat.update(_flatten_config_tree(value, prefix=f"{prefix}{key}."))
+        else:
+            flat[key] = value
+    return flat
+
+
+def _parse_yaml_scalar(value: str) -> Any:
+    text = value.strip()
+    lower = text.lower()
+    if lower in {"true", "false"}:
+        return lower == "true"
+    if lower in {"null", "none"}:
+        return None
+    try:
+        if any(ch in text for ch in [".", "e", "E"]):
+            return float(text)
+        return int(text)
+    except ValueError:
+        return text.strip('"').strip("'")
+
+
+def _simple_yaml_load(text: str) -> dict:
+    """最小 YAML 读取器，仅覆盖本项目分层配置使用的映射和列表语法。"""
+    root: dict[str, Any] = {}
+    stack: list[tuple[int, Any]] = [(-1, root)]
+    last_key_at_indent: dict[int, tuple[dict, str]] = {}
+
+    for raw_line in text.splitlines():
+        line = raw_line.split("#", 1)[0].rstrip()
+        if not line.strip():
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        content = line.strip()
+
+        if content.startswith("- "):
+            while stack and indent < stack[-1][0]:
+                stack.pop()
+            parent = stack[-1][1]
+            item = _parse_yaml_scalar(content[2:])
+            if not isinstance(parent, list):
+                container, key = last_key_at_indent[indent]
+                new_list: list[Any] = []
+                container[key] = new_list
+                stack.append((indent, new_list))
+                parent = new_list
+            parent.append(item)
+            continue
+
+        while stack and indent <= stack[-1][0]:
+            stack.pop()
+        parent = stack[-1][1]
+
+        key, _, raw_value = content.partition(":")
+        key = key.strip()
+        raw_value = raw_value.strip()
+        if raw_value:
+            assert isinstance(parent, dict)
+            parent[key] = _parse_yaml_scalar(raw_value)
+        else:
+            assert isinstance(parent, dict)
+            child: dict[str, Any] = {}
+            parent[key] = child
+            last_key_at_indent[indent + 2] = (parent, key)
+            stack.append((indent, child))
+
+    return root
+
+
+def _load_yaml_mapping(path: Path, yaml_module: Any, visited: set[Path]) -> dict:
+    """加载单个 YAML，并递归展开 defaults 列表。"""
+    resolved = path.resolve()
+    if resolved in visited:
+        raise ValueError(f"检测到循环配置引用: {path}")
+    visited.add(resolved)
+
+    with path.open("r", encoding="utf-8") as f:
+        text = f.read()
+    loaded = yaml_module.safe_load(text) if yaml_module is not None else _simple_yaml_load(text)
+    loaded = loaded or {}
+    if not isinstance(loaded, Mapping):
+        raise ValueError(f"配置文件顶层必须是映射结构: {path}")
+
+    merged = {}
+    defaults = loaded.get("defaults", [])
+    if defaults is None:
+        defaults = []
+    if not isinstance(defaults, list):
+        raise ValueError(f"defaults 必须是列表: {path}")
+    for item in defaults:
+        default_path = path.parent / str(item)
+        merged.update(_load_yaml_mapping(default_path, yaml_module, visited))
+
+    body = {key: value for key, value in loaded.items() if key != "defaults"}
+    merged.update(body)
+    visited.remove(resolved)
+    return merged
+
+
+def load_config_files(paths: list[str] | tuple[str, ...], target: Config | None = None, strict: bool = True) -> Config:
+    """
+    加载一个或多个分层 YAML 配置文件，并写回当前 Config 单例。
+
+    后加载的文件覆盖先加载的文件；YAML 的层级只用于组织，叶子键必须对应 Config 字段。
+    """
+    cfg = target if target is not None else configs
+    if not paths:
+        return cfg
+
+    try:
+        import yaml
+    except ImportError:
+        yaml = None
+
+    merged = {}
+    for raw_path in paths:
+        path = Path(raw_path)
+        if not path.exists():
+            raise FileNotFoundError(f"配置文件不存在: {path}")
+        loaded = _load_yaml_mapping(path, yaml, set())
+        merged.update(_flatten_config_tree(loaded))
+
+    unknown = [key for key in merged if not hasattr(cfg, key)]
+    if unknown and strict:
+        raise KeyError(f"配置文件包含未知字段: {unknown}")
+    cfg.update_from_dict({key: value for key, value in merged.items() if hasattr(cfg, key)})
+    return cfg
+
 # 全局单例实例化，保持向下兼容
 configs = Config()
-

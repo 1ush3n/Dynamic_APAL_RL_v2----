@@ -730,6 +730,14 @@ class AirLineEnv_Graph(gym.Env):
         # 5. 四者取大，得到实际安排进时间表里的开工时刻
         start_time = max(min_start_bound, station_ready_time)
         finish_time = start_time + duration
+        team_wait_h = max(0.0, team_ready_time - self.current_time)
+        station_wait_h = max(0.0, station_ready_time - min_start_bound)
+        worker_idle_ratio_before = float(np.mean(self.worker_free_time <= self.current_time)) if self.num_workers > 0 else 0.0
+        total_slots_before = max(1, int(np.sum(self.station_available_slots)))
+        busy_slots_before = 0
+        for s in range(self.num_stations):
+            busy_slots_before += sum(1 for finish_t in self.station_task_finish_times[s] if finish_t > self.current_time)
+        station_slot_vacancy_ratio_before = max(0.0, float(total_slots_before - busy_slots_before) / float(total_slots_before))
         
         # 更新工人状态与站位绑定
         for w in team:
@@ -782,6 +790,13 @@ class AirLineEnv_Graph(gym.Env):
         coef_std = configs.r_coef_std
         
         base_penalty = -(coef_makespan * norm_delta_makespan) - (coef_std * norm_delta_std)
+        wait_penalty_raw = (
+            getattr(configs, 'r_coef_wait', 0.0)
+            * ((team_wait_h + station_wait_h) / max(1e-6, self.mean_task_time))
+        )
+        idle_penalty_raw = getattr(configs, 'r_coef_idle', 0.0) * worker_idle_ratio_before
+        if getattr(configs, 'enable_resource_wait_penalty', False):
+            base_penalty -= (wait_penalty_raw + idle_penalty_raw)
         
         # 关键路径激励 (Critical Path Incentive)
         # 如果调度的是关键路径任务且全局开关开启，我们在进度奖励上分配更高的权重，激励智能体优先排关键路径工序
@@ -810,7 +825,13 @@ class AirLineEnv_Graph(gym.Env):
         # 收集物理诊断指标传回主进程，用于 TensorBoard 进行 Reward 分项拆解
         info = {
             'makespan_penalty': float(coef_makespan * norm_delta_makespan * configs.reward_scale),
-            'std_penalty': float(coef_std * norm_delta_std * configs.reward_scale)
+            'std_penalty': float(coef_std * norm_delta_std * configs.reward_scale),
+            'resource_wait_penalty_candidate': float(wait_penalty_raw * configs.reward_scale),
+            'resource_idle_penalty_candidate': float(idle_penalty_raw * configs.reward_scale),
+            'team_wait_h': float(team_wait_h),
+            'station_wait_h': float(station_wait_h),
+            'worker_idle_ratio_before': float(worker_idle_ratio_before),
+            'station_slot_vacancy_ratio_before': float(station_slot_vacancy_ratio_before),
         }
         if not getattr(configs, 'use_dense_progress_reward', False) and is_task_critical:
             info['critical_bonus'] = float(critical_bonus * configs.reward_scale)

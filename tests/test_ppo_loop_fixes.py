@@ -12,6 +12,7 @@ from pathlib import Path
 
 import torch
 import subprocess
+from torch_geometric.data import Batch
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
@@ -20,8 +21,10 @@ if str(PROJECT_ROOT) not in sys.path:
 from configs import configs
 from core.event_engine import Event, EventType
 from environment import AirLineEnv_Graph
+from models.hb_gat_pn import HBGATPN
 from ppo_agent import PPOAgent
 from train import PROJECT_ROOT as TRAIN_PROJECT_ROOT
+from train import Memory
 from train import refresh_env_observation, resolve_workspace_path
 from tests.runtime_safety import seed_everything, temporary_config
 
@@ -165,3 +168,162 @@ def test_train_resolve_workspace_path_handles_relative_and_absolute() -> None:
 
     assert relative == TRAIN_PROJECT_ROOT / "data" / "283.csv"
     assert absolute == relative
+
+
+def test_gpu_batch_rebuild_none_falls_back_to_cpu_without_y_task_crash(monkeypatch) -> None:
+    """GPU fast rebuild 返回 None 时，PPO update 应自动降级，不能在 batch.y_task 处崩溃。"""
+
+    seed_everything(123)
+    overrides = {
+        "n_w": 40,
+        "n_m": 5,
+        "hidden_dim": 32,
+        "num_gat_layers": 1,
+        "num_heads": 2,
+        "batch_size": 2,
+        "accumulation_steps": 1,
+        "k_epochs": 1,
+        "use_schedule_free": False,
+        "use_ema": False,
+        "use_shared_trunk": False,
+        "use_gradient_checkpointing": False,
+        "enable_gpu_batch_rebuild": True,
+        "enable_dynamic_events": False,
+        "enable_station_breakdown": False,
+        "enable_material_delay": False,
+        "randomize_durations": False,
+    }
+
+    with temporary_config(configs, overrides):
+        device = torch.device("cpu")
+        env = AirLineEnv_Graph(data_path_or_dir=str(PROJECT_ROOT / "data" / "283.csv"), seed=123)
+        model = HBGATPN(configs).to(device)
+        agent = PPOAgent(
+            model=model,
+            lr=configs.lr,
+            gamma=configs.gamma,
+            k_epochs=configs.k_epochs,
+            eps_clip=configs.eps_clip,
+            device=device,
+            batch_size=configs.batch_size,
+            total_timesteps=2,
+        )
+        monkeypatch.setattr(agent.gpu_graph_manager, "batched_rebuild_on_gpu", lambda snapshots, env_obj: None)
+
+        memory = Memory()
+        state = env.reset(randomize_duration=False, randomize_workers=False, seed=123)
+        for _ in range(2):
+            masks = env.get_masks()
+            if masks[0].all():
+                assert env.try_wait_for_resources()
+                state = refresh_env_observation(env)
+                masks = env.get_masks()
+            action, logprob, value, _, is_invalid = agent.select_action(
+                state.to(device),
+                mask_task=masks[0].to(device),
+                mask_station_matrix=masks[1].to(device),
+                mask_worker=masks[2].to(device),
+                deterministic=True,
+            )
+            assert action is not None
+            assert not is_invalid
+            memory.states.append(env.get_state_snapshot())
+            memory.actions.append(action)
+            memory.logprobs.append(logprob)
+            memory.values.append(value)
+            memory.masks.append(masks)
+            state, reward, done, _ = env.step(action)
+            memory.rewards.append(float(reward))
+            memory.is_terminals.append(bool(done))
+            if done:
+                break
+
+        metrics = agent.update(memory, env, current_ep=1)
+
+        assert "Loss/Total" in metrics
+        assert metrics["PPO/GPURebuildFallbackCount"] >= 1
+        assert torch.isfinite(torch.tensor(metrics["Loss/Total"]))
+
+
+def test_gpu_batch_rebuild_missing_node_batch_vectors_are_repaired(monkeypatch) -> None:
+    """GPU rebuild 返回缺少 node.batch 的 Batch 时，PPO update 应自动补齐。"""
+
+    seed_everything(123)
+    overrides = {
+        "n_w": 40,
+        "n_m": 5,
+        "hidden_dim": 32,
+        "num_gat_layers": 1,
+        "num_heads": 2,
+        "batch_size": 2,
+        "accumulation_steps": 1,
+        "k_epochs": 1,
+        "use_schedule_free": False,
+        "use_ema": False,
+        "use_shared_trunk": False,
+        "use_gradient_checkpointing": False,
+        "enable_gpu_batch_rebuild": True,
+        "enable_dynamic_events": False,
+        "enable_station_breakdown": False,
+        "enable_material_delay": False,
+        "randomize_durations": False,
+    }
+
+    with temporary_config(configs, overrides):
+        device = torch.device("cpu")
+        env = AirLineEnv_Graph(data_path_or_dir=str(PROJECT_ROOT / "data" / "283.csv"), seed=123)
+        model = HBGATPN(configs).to(device)
+        agent = PPOAgent(
+            model=model,
+            lr=configs.lr,
+            gamma=configs.gamma,
+            k_epochs=configs.k_epochs,
+            eps_clip=configs.eps_clip,
+            device=device,
+            batch_size=configs.batch_size,
+            total_timesteps=2,
+        )
+
+        def rebuild_without_node_batch(snapshots, env_obj):
+            batch = Batch.from_data_list([env_obj.rebuild_state_from_snapshot(snap) for snap in snapshots]).to(device)
+            for node_type in ("task", "station", "worker"):
+                if "batch" in batch[node_type]:
+                    del batch[node_type]["batch"]
+            return batch
+
+        monkeypatch.setattr(agent.gpu_graph_manager, "batched_rebuild_on_gpu", rebuild_without_node_batch)
+
+        memory = Memory()
+        state = env.reset(randomize_duration=False, randomize_workers=False, seed=123)
+        for _ in range(2):
+            masks = env.get_masks()
+            if masks[0].all():
+                assert env.try_wait_for_resources()
+                state = refresh_env_observation(env)
+                masks = env.get_masks()
+            action, logprob, value, _, is_invalid = agent.select_action(
+                state.to(device),
+                mask_task=masks[0].to(device),
+                mask_station_matrix=masks[1].to(device),
+                mask_worker=masks[2].to(device),
+                deterministic=True,
+            )
+            assert action is not None
+            assert not is_invalid
+            memory.states.append(env.get_state_snapshot())
+            memory.actions.append(action)
+            memory.logprobs.append(logprob)
+            memory.values.append(value)
+            memory.masks.append(masks)
+            state, reward, done, _ = env.step(action)
+            memory.rewards.append(float(reward))
+            memory.is_terminals.append(bool(done))
+            if done:
+                break
+
+        metrics = agent.update(memory, env, current_ep=1)
+
+        assert "Loss/Total" in metrics
+        assert metrics["PPO/GPURebuildFallbackCount"] == 0
+        assert metrics["PPO/BatchVectorRepairCount"] >= 3
+        assert torch.isfinite(torch.tensor(metrics["Loss/Total"]))

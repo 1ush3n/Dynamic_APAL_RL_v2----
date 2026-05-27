@@ -12,6 +12,7 @@ import sys
 import io
 import traceback
 import argparse
+import json
 from pathlib import Path
 
 if sys.platform == 'win32':
@@ -31,7 +32,7 @@ from datetime import datetime
 from environment import AirLineEnv_Graph
 from models.hb_gat_pn import HBGATPN
 from ppo_agent import PPOAgent
-from configs import configs
+from configs import configs, load_config_files
 import pandas as pd
 from baselines.heuristic.baseline_ga import GeneticAlgorithmScheduler
 from utils.visualization import plot_gantt
@@ -45,6 +46,50 @@ def resolve_workspace_path(path_like, base_dir: Path = PROJECT_ROOT) -> Path:
     """将配置中的路径解析为跨平台绝对路径；绝对路径保持不变。"""
     path = Path(path_like)
     return path if path.is_absolute() else base_dir / path
+
+
+def sanitize_experiment_name(name: object) -> str:
+    """将实验名压缩为安全目录名，避免不同配置的 checkpoint 互相覆盖。"""
+    raw = str(name or "default").strip()
+    safe = "".join(ch if ch.isalnum() or ch in {"-", "_", "."} else "_" for ch in raw)
+    return safe or "default"
+
+
+def resolve_checkpoint_paths(config_obj=configs) -> dict[str, Path]:
+    """按 experiment_name/checkpoint_root 解析当前实验的模型保存路径。"""
+    root = resolve_workspace_path(getattr(config_obj, "checkpoint_root", "checkpoints"))
+    experiment_name = sanitize_experiment_name(getattr(config_obj, "experiment_name", "default"))
+    model_dir = root / experiment_name
+    best_model_dir = model_dir / "bestmodel"
+    return {
+        "model_dir": model_dir,
+        "checkpoint_path": model_dir / "latest_checkpoint.pth",
+        "best_model_dir": best_model_dir,
+        "best_model_path": best_model_dir / "best_model.pth",
+        "best_model_meta_path": best_model_dir / "best_model_meta.json",
+    }
+
+
+def write_best_model_meta(
+    meta_path: Path,
+    *,
+    episode: int,
+    eval_makespan: float,
+    config_obj=configs,
+) -> None:
+    """保存 best model 的可追溯元数据，方便服务器和本机定位模型来源。"""
+    meta_path.parent.mkdir(parents=True, exist_ok=True)
+    meta = {
+        "episode": int(episode),
+        "eval_makespan": float(eval_makespan),
+        "config_paths": list(getattr(config_obj, "config_paths", ())),
+        "timestamp": datetime.now().isoformat(timespec="seconds"),
+        "experiment_name": sanitize_experiment_name(getattr(config_obj, "experiment_name", "default")),
+        "data_file_path": getattr(config_obj, "data_file_path", ""),
+        "train_data_path_or_dir": getattr(config_obj, "train_data_path_or_dir", ""),
+    }
+    with meta_path.open("w", encoding="utf-8") as f:
+        json.dump(meta, f, ensure_ascii=False, indent=2)
 
 # 设置全局随机种子
 def set_seed(seed=42):
@@ -103,6 +148,139 @@ def refresh_env_observation(env):
 # ---------------------------------------------------------------------------
 # 评估函数
 # ---------------------------------------------------------------------------
+def _get_cpm_earliest_starts(ctx: dict) -> np.ndarray:
+    """基于静态工序图计算 CPM 最早开工时间，用于 APAL 诊断指标。"""
+    cached = ctx.get("_diag_cpm_earliest_starts")
+    if cached is not None:
+        return cached
+
+    task_static_feat = ctx["task_static_feat"]
+    durations = task_static_feat[:, 0].detach().cpu().numpy() if torch.is_tensor(task_static_feat) else np.asarray(task_static_feat)[:, 0]
+    num_tasks = len(durations)
+    predecessors = ctx["predecessors"]
+    successors = ctx["successors"]
+    def _neighbors(container, idx: int):
+        return container.get(idx, []) if hasattr(container, "get") else container[idx]
+
+    indegree = [len(_neighbors(predecessors, i)) for i in range(num_tasks)]
+    queue = [i for i, deg in enumerate(indegree) if deg == 0]
+    topo_order = []
+    while queue:
+        node = queue.pop(0)
+        topo_order.append(node)
+        for nxt in _neighbors(successors, node):
+            indegree[nxt] -= 1
+            if indegree[nxt] == 0:
+                queue.append(nxt)
+
+    earliest = np.zeros(num_tasks, dtype=float)
+    for node in topo_order:
+        for pred in _neighbors(predecessors, node):
+            earliest[node] = max(earliest[node], earliest[pred] + durations[pred])
+    ctx["_diag_cpm_earliest_starts"] = earliest
+    return earliest
+
+
+def compute_apal_rollout_diagnostics(env_proxy, snapshot: dict, masks) -> dict:
+    """从轻量 snapshot 计算 APAL 专属 rollout 诊断，不修改环境状态。"""
+    task_mask, _, _ = masks
+    current_time = float(snapshot["current_time"])
+    worker_free_time = np.asarray(snapshot["worker_free_time"], dtype=float)
+    station_slots = np.asarray(
+        snapshot.get("station_available_slots", np.full(len(snapshot["station_loads"]), configs.max_slots_per_station)),
+        dtype=float,
+    )
+
+    schedulable_tasks = float((~task_mask).sum().item())
+    worker_waits = np.maximum(0.0, worker_free_time - current_time)
+    avg_worker_wait_h = float(worker_waits.mean()) if worker_waits.size > 0 else 0.0
+    worker_idle_ratio = float(np.mean(worker_free_time <= current_time)) if worker_free_time.size > 0 else 0.0
+
+    active_counts = np.zeros(len(station_slots), dtype=float)
+    station_next_finish = [[] for _ in range(len(station_slots))]
+    for _, station_id, _, _, finish_time in snapshot["assigned_tasks"]:
+        if station_id >= 0 and finish_time > current_time:
+            active_counts[station_id] += 1.0
+            station_next_finish[station_id].append(float(finish_time))
+
+    free_slots = np.maximum(0.0, station_slots - active_counts)
+    station_slot_vacancy_ratio = float(free_slots.sum() / max(1.0, station_slots.sum()))
+    station_waits = []
+    for sid, finishes in enumerate(station_next_finish):
+        if len(finishes) >= max(1, int(station_slots[sid])):
+            station_waits.append(max(0.0, min(finishes) - current_time))
+        else:
+            station_waits.append(0.0)
+    avg_station_wait_h = float(np.mean(station_waits)) if station_waits else 0.0
+
+    critical_offset_values = []
+    dataset_idx = snapshot.get("dataset_idx", 0)
+    ctx = env_proxy.dataset_pool[dataset_idx]
+    is_critical = np.asarray(ctx.get("is_critical", []), dtype=bool)
+    if is_critical.size > 0:
+        cpm_earliest = _get_cpm_earliest_starts(ctx)
+        for task_id, _, _, start_time, _ in snapshot["assigned_tasks"]:
+            if 0 <= task_id < len(is_critical) and is_critical[task_id]:
+                critical_offset_values.append(max(0.0, float(start_time) - float(cpm_earliest[task_id])))
+
+    return {
+        "schedulable_tasks": schedulable_tasks,
+        "avg_resource_wait_h": avg_worker_wait_h + avg_station_wait_h,
+        "station_slot_vacancy_ratio": station_slot_vacancy_ratio,
+        "worker_idle_ratio": worker_idle_ratio,
+        "critical_start_offset_h": float(np.mean(critical_offset_values)) if critical_offset_values else np.nan,
+    }
+
+
+def select_actions_batch_compat(
+    agent,
+    *,
+    obs_list,
+    mask_task_list,
+    mask_station_matrix_list,
+    mask_worker_list,
+    deterministic: bool,
+    temperature: float,
+    is_eval: bool,
+):
+    """兼容旧版 PPOAgent：缺少批量动作接口时退回逐环境采样。"""
+    batch_selector = getattr(agent, "select_actions_batch", None)
+    if callable(batch_selector):
+        return batch_selector(
+            obs_list=obs_list,
+            mask_task_list=mask_task_list,
+            mask_station_matrix_list=mask_station_matrix_list,
+            mask_worker_list=mask_worker_list,
+            deterministic=deterministic,
+            temperature=temperature,
+            is_eval=is_eval,
+        )
+
+    if not getattr(agent, "_warned_missing_batch_selector", False):
+        print("WARNING: PPOAgent 缺少 select_actions_batch，已退回逐环境 select_action。请确认 ppo_agent.py 与 train.py 版本一致。")
+        setattr(agent, "_warned_missing_batch_selector", True)
+
+    results = []
+    for obs, task_mask, station_mask, worker_mask in zip(
+        obs_list,
+        mask_task_list,
+        mask_station_matrix_list,
+        mask_worker_list,
+    ):
+        results.append(
+            agent.select_action(
+                obs,
+                mask_task=task_mask,
+                mask_station_matrix=station_mask,
+                mask_worker=worker_mask,
+                deterministic=deterministic,
+                temperature=temperature,
+                is_eval=is_eval,
+            )
+        )
+    return results
+
+
 def evaluate_model(env, agent, num_runs=1, temperature=None, writer=None, current_ep=0):
     """
     使用包含温度平滑的定制定向策略评估当前模型性能。
@@ -297,6 +475,15 @@ def train(args):
         last_metrics = {}
         
         print("--- 开始训练 (Starting Training) ---")
+        dynamic_flags = {
+            "enable_dynamic_events": getattr(configs, "enable_dynamic_events", False),
+            "enable_station_breakdown": getattr(configs, "enable_station_breakdown", False),
+            "enable_material_delay": getattr(configs, "enable_material_delay", False),
+            "enable_online_duration_perturb": getattr(configs, "enable_online_duration_perturb", False),
+            "enable_worker_fatigue": getattr(configs, "enable_worker_fatigue", False),
+        }
+        print(f"实验名称: {sanitize_experiment_name(getattr(configs, 'experiment_name', 'default'))}")
+        print(f"动态扰动开关: {dynamic_flags}")
         
         # 1. 硬件自检与主计算设备公告
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -384,9 +571,11 @@ def train(args):
         
         # 3. 断点续训 (Resume Training)
         start_episode = 1
-        model_dir = resolve_workspace_path("checkpoints")
+        checkpoint_paths = resolve_checkpoint_paths(configs)
+        model_dir = checkpoint_paths["model_dir"]
         model_dir.mkdir(parents=True, exist_ok=True)
-        checkpoint_path = model_dir / "latest_checkpoint.pth"
+        checkpoint_path = checkpoint_paths["checkpoint_path"]
+        print(f"Checkpoint 目录: {model_dir}")
         
         if args.resume and checkpoint_path.exists():
             print(f"正在从 {checkpoint_path} 恢复训练...")
@@ -426,12 +615,13 @@ def train(args):
         
         # 最佳模型记录
         best_makespan = float('inf')
-        best_model_dir = model_dir / "bestmodel"
+        best_model_dir = checkpoint_paths["best_model_dir"]
         best_model_dir.mkdir(parents=True, exist_ok=True)
-        best_model_path = best_model_dir / "best_model.pth"
+        best_model_path = checkpoint_paths["best_model_path"]
+        best_model_meta_path = checkpoint_paths["best_model_meta_path"]
         
         # 4. TensorBoard 设置
-        run_name = f"ALB_PPO_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+        run_name = f"{sanitize_experiment_name(getattr(configs, 'experiment_name', 'default'))}_ALB_PPO_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
         log_dir = resolve_workspace_path(configs.log_dir) / run_name
         writer = SummaryWriter(str(log_dir))
         print(f"TensorBoard 日志目录: {log_dir}")
@@ -476,6 +666,23 @@ def train(args):
             prof_mask_cum = prof_select_cum = prof_snapshot_cum = prof_step_cum = 0.0
             prof_deadlock_cum = 0.0
             prof_step_count = 0
+            apal_diag_sums = {
+                "schedulable_tasks": 0.0,
+                "avg_resource_wait_h": 0.0,
+                "station_slot_vacancy_ratio": 0.0,
+                "worker_idle_ratio": 0.0,
+                "critical_start_offset_h": 0.0,
+            }
+            apal_diag_counts = {key: 0 for key in apal_diag_sums}
+            reward_diag_sums = {
+                "resource_wait_penalty_candidate": 0.0,
+                "resource_idle_penalty_candidate": 0.0,
+                "team_wait_h": 0.0,
+                "station_wait_h": 0.0,
+                "worker_idle_ratio_before": 0.0,
+                "station_slot_vacancy_ratio_before": 0.0,
+            }
+            reward_diag_count = 0
             
             prof_ep_t0 = time.perf_counter() if use_profiler else 0.0
             
@@ -528,6 +735,18 @@ def train(args):
                 active_indices = [i for i, d in enumerate(dones) if not d]
                 if not active_indices:
                     break
+
+                for i in active_indices:
+                    diag_snapshot = (
+                        rollout_snapshots[i]
+                        if use_fast_path and rollout_snapshots is not None
+                        else vec_env.envs[i].get_state_snapshot()
+                    )
+                    apal_diag = compute_apal_rollout_diagnostics(vec_env.envs[i], diag_snapshot, masks_list[i])
+                    for key, value in apal_diag.items():
+                        if np.isfinite(value):
+                            apal_diag_sums[key] += float(value)
+                            apal_diag_counts[key] += 1
                 
                 # Batch Inference for Active Envs
                 actions = [None] * num_envs
@@ -538,14 +757,15 @@ def train(args):
                 active_mask_worker = [masks_list[i][2] for i in active_indices]
                 
                 prof_select_t0 = time.perf_counter() if use_profiler else 0.0
-                batch_results = agent.select_actions_batch(
+                batch_results = select_actions_batch_compat(
+                    agent,
                     obs_list=active_obs,
                     mask_task_list=active_mask_task,
                     mask_station_matrix_list=active_mask_station,
                     mask_worker_list=active_mask_worker,
                     deterministic=False,
                     temperature=current_temp,
-                    is_eval=False
+                    is_eval=False,
                 )
                 if use_profiler:
                     prof_select_cum += time.perf_counter() - prof_select_t0
@@ -622,6 +842,9 @@ def train(args):
                         info = infos[i]
                         ep_makespan_penalties[i] += info.get('makespan_penalty', 0.0)
                         ep_std_penalties[i] += info.get('std_penalty', 0.0)
+                        for key in reward_diag_sums:
+                            reward_diag_sums[key] += float(info.get(key, 0.0))
+                        reward_diag_count += 1
             
             # Episode Summary
             avg_reward = sum(ep_rewards) / num_envs
@@ -654,6 +877,13 @@ def train(args):
             writer.add_scalar('RewardDetail/Makespan_Penalty_Mean', avg_makespan_penalty, ep)
             writer.add_scalar('RewardDetail/Load_Balance_Penalty_Mean', avg_std_penalty, ep)
             writer.add_scalar('RewardDetail/Deadlock_Penalty_Mean', avg_deadlock_penalty, ep)
+            for key, total in apal_diag_sums.items():
+                count = apal_diag_counts[key]
+                if count > 0:
+                    writer.add_scalar(f'APAL/{key}', total / count, ep)
+            if reward_diag_count > 0:
+                for key, total in reward_diag_sums.items():
+                    writer.add_scalar(f'RewardDiagnostic/{key}', total / reward_diag_count, ep)
             
             status_strs = ["DEADLOCK" if len(vec_env.envs[i].assigned_tasks) < vec_env.envs[i].num_tasks else "COMPLETED" for i in range(num_envs)]
             print(f"Episode {ep} | Avg Reward: {avg_reward:.2f} | Avg Makespan: {avg_makespan:.1f} | Statuses: {status_strs}")
@@ -713,7 +943,13 @@ def train(args):
                         min_lr = 1e-6
                         current_lr = configs.lr - progress * (configs.lr - min_lr)
                         for param_group in agent.optimizer.param_groups:
-                            param_group['lr'] = current_lr
+                            group_name = param_group.get('name', '')
+                            if group_name == 'actor':
+                                param_group['lr'] = current_lr * getattr(configs, 'actor_lr_multiplier', 1.0)
+                            elif group_name == 'critic':
+                                param_group['lr'] = current_lr * getattr(configs, 'critic_lr_multiplier', 1.0)
+                            else:
+                                param_group['lr'] = current_lr
                             
                     last_metrics = metrics
                     
@@ -781,6 +1017,12 @@ def train(args):
                 if makespan < best_makespan:
                     best_makespan = makespan
                     torch.save(agent.policy.state_dict(), best_model_path)
+                    write_best_model_meta(
+                        best_model_meta_path,
+                        episode=ep,
+                        eval_makespan=best_makespan,
+                        config_obj=configs,
+                    )
                     print(f"NNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNew Best Model Saved! Makespan: {best_makespan}")
                     
                     # [Real-time Tracer] 实时快照抓拍最好成绩的排单策略
@@ -902,11 +1144,29 @@ if __name__ == "__main__":
     args = parser.parse_args()
     
     # 动态写入 configs 对象，由于各处都会 import configs，可实现全局透传
+    # 先保持旧版 argparse 默认值行为，再加载 YAML，最后只让显式命令行参数覆盖 YAML。
     setattr(configs, 'ablation_no_gat', args.ablation_no_gat)
     setattr(configs, 'ablation_no_pointer', args.ablation_no_pointer)
     setattr(configs, 'ablation_no_mask', args.ablation_no_mask)
     setattr(configs, 'data_file_path', args.data_path)
     setattr(configs, 'seed', args.seed)
     setattr(configs, 'max_episodes', args.max_episodes)
+
+    if args.config:
+        load_config_files(args.config, configs)
+        setattr(configs, 'config_paths', tuple(args.config))
+        argv = set(sys.argv[1:])
+        if '--ablation_no_gat' in argv:
+            setattr(configs, 'ablation_no_gat', True)
+        if '--ablation_no_pointer' in argv:
+            setattr(configs, 'ablation_no_pointer', True)
+        if '--ablation_no_mask' in argv:
+            setattr(configs, 'ablation_no_mask', True)
+        if '--data_path' in argv:
+            setattr(configs, 'data_file_path', args.data_path)
+        if '--seed' in argv:
+            setattr(configs, 'seed', args.seed)
+        if '--max_episodes' in argv:
+            setattr(configs, 'max_episodes', args.max_episodes)
     
     train(args)

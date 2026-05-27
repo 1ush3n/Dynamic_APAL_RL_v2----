@@ -20,8 +20,8 @@ except ImportError:
 
 class PPOAgent:
     """
-    PPO (Proximal Policy Optimization) 智能体。
-    负责与 Environment 交互，收集轨迹，并更新 Strategy Network。
+    PPO (Proximal Policy Optimization) 鏅鸿兘浣撱€?
+    璐熻矗涓?Environment 浜や簰锛屾敹闆嗚建杩癸紝骞舵洿鏂?Strategy Network銆?
     """
     def __init__(self, model, lr, gamma, k_epochs, eps_clip, device, batch_size=4, total_timesteps=0):
         self.policy = model.to(device)
@@ -31,36 +31,52 @@ class PPOAgent:
         
         self.use_schedule_free = getattr(configs, 'use_schedule_free', False)
         
-        # [SF Enhancement] 若未安装 schedulefree 库，强行降级为普通 AdamW 优化模式，防止后续发生 train()/eval() 调用崩溃
+        # [SF Enhancement] 鑻ユ湭瀹夎 schedulefree 搴擄紝寮鸿闄嶇骇涓烘櫘閫?AdamW 浼樺寲妯″紡锛岄槻姝㈠悗缁彂鐢?train()/eval() 璋冪敤宕╂簝
         if self.use_schedule_free and AdamWScheduleFree is None:
             print("WARNING: ScheduleFree is requested but the 'schedulefree' package is not installed. Falling back to default AdamW.")
             self.use_schedule_free = False
         
+        actor_lr_multiplier = float(getattr(configs, 'actor_lr_multiplier', 1.0))
+        critic_lr_multiplier = float(getattr(configs, 'critic_lr_multiplier', 1.0))
+        actor_params = []
+        critic_params = []
+        for name, param in self.policy.named_parameters():
+            if not param.requires_grad:
+                continue
+            if 'critic' in name or 'attn' in name:
+                critic_params.append(param)
+            else:
+                actor_params.append(param)
+        optimizer_params = [
+            {'params': actor_params, 'lr': lr * actor_lr_multiplier, 'name': 'actor'},
+            {'params': critic_params, 'lr': lr * critic_lr_multiplier, 'name': 'critic'},
+        ]
+
         if self.use_schedule_free and AdamWScheduleFree is not None:
-            # [SF Enhancement] 动态调整预热期，设定为总更新步数的 5% (最小 100)
+            # [SF Enhancement] 鍔ㄦ€佽皟鏁撮鐑湡锛岃瀹氫负鎬绘洿鏂版鏁扮殑 5% (鏈€灏?100)
             warmup = getattr(configs, 'sf_warmup_steps', max(100, int(max(1, total_timesteps) * 0.05)))
-            self.optimizer = AdamWScheduleFree(self.policy.parameters(), lr=lr, weight_decay=1e-4, warmup_steps=warmup)
+            self.optimizer = AdamWScheduleFree(optimizer_params, lr=lr, weight_decay=1e-4, warmup_steps=warmup)
         else:
-            self.optimizer = torch.optim.AdamW(self.policy.parameters(), lr=lr, weight_decay=1e-4)
+            self.optimizer = torch.optim.AdamW(optimizer_params, lr=lr, weight_decay=1e-4)
             
         self.use_ema = getattr(configs, 'use_ema', False)
         self.ema_decay = getattr(configs, 'ema_decay', 0.995)
         
-        # [SF Enhancement] 自动覆盖 EMA 防止控制权冲突与冗余计算
+        # [SF Enhancement] 鑷姩瑕嗙洊 EMA 闃叉鎺у埗鏉冨啿绐佷笌鍐椾綑璁＄畻
         if self.use_schedule_free and self.use_ema:
-            print("INFO: ScheduleFree 优化器已开启，自动从实例级禁用传统的 EMA 同步机制。")
+            print("INFO: ScheduleFree optimizer enabled; disabling EMA to avoid duplicate parameter averaging.")
             self.use_ema = False
             
         if self.use_ema:
             self.ema_policy = copy.deepcopy(self.policy).to(device)
-            # 冻结 EMA 模型的梯度运算，它只作为旁观者接收指派
+            # 鍐荤粨 EMA 妯″瀷鐨勬搴﹁繍绠楋紝瀹冨彧浣滀负鏃佽鑰呮帴鏀舵寚娲?
             for param in self.ema_policy.parameters():
                 param.requires_grad = False
                 
         self.lr = lr
-        self.gamma = gamma          # 折扣因子
-        self.k_epochs = k_epochs    # 每次 Update 的迭代轮数
-        self.eps_clip = eps_clip    # PPO Clip参数 (e.g., 0.2)
+        self.gamma = gamma          # 鎶樻墸鍥犲瓙
+        self.k_epochs = k_epochs    # 姣忔 Update 鐨勮凯浠ｈ疆鏁?
+        self.eps_clip = eps_clip    # PPO Clip鍙傛暟 (e.g., 0.2)
         self.device = device
         self.batch_size = batch_size
         self.accumulation_steps = configs.accumulation_steps
@@ -78,7 +94,7 @@ class PPOAgent:
         self.amp_enabled = self.amp_device_type == "cuda"
         self.scaler = torch.amp.GradScaler(self.amp_device_type, enabled=self.amp_enabled)
         
-        # 自适应评估新旧策略差距 (KL散度) 的方法在 update 尾部变动 LR。
+        # 鑷€傚簲璇勪及鏂版棫绛栫暐宸窛 (KL鏁ｅ害) 鐨勬柟娉曞湪 update 灏鹃儴鍙樺姩 LR銆?
 
     def autocast_context(self):
         """返回与当前设备匹配的 AMP 上下文，CPU 路径默认禁用混合精度。"""
@@ -87,19 +103,56 @@ class PPOAgent:
         return nullcontext()
 
     def clear_device_cache(self) -> None:
-        """按当前设备清理缓存，降低连续 PPO 更新后的显存/内存残留风险。"""
+        """按当前设备清理缓存，降低连续 PPO 更新后的显存或内存残留风险。"""
         gc.collect()
         if self.amp_device_type == "cuda" and torch.cuda.is_available():
             torch.cuda.empty_cache()
 
     def get_memory_snapshot(self) -> Dict[str, float]:
-        """返回当前设备显存快照，单位 GB；CPU 环境返回 0。"""
+        """返回当前设备显存快照，单位为 GB；CPU 环境返回 0。"""
         if self.amp_device_type != "cuda" or not torch.cuda.is_available():
             return {"allocated_gb": 0.0, "reserved_gb": 0.0}
         return {
             "allocated_gb": torch.cuda.memory_allocated() / 1024**3,
             "reserved_gb": torch.cuda.memory_reserved() / 1024**3,
         }
+
+    def ensure_hetero_batch_vectors(self, batch: HeteroData, batch_size: Optional[int] = None) -> int:
+        """确保 task/station/worker 都带有 PyG batch 向量。"""
+        if batch_size is None:
+            if hasattr(batch, 'y_task'):
+                batch_size = int(batch.y_task.view(-1).numel())
+            elif hasattr(batch['task'], 'ptr'):
+                batch_size = int(batch['task'].ptr.numel() - 1)
+            else:
+                batch_size = 1
+        if batch_size <= 0:
+            raise ValueError("HeteroData batch_size 必须大于 0")
+
+        repaired = 0
+        for node_type in ('task', 'station', 'worker'):
+            storage = batch[node_type]
+            if not hasattr(storage, 'x') or storage.x is None:
+                continue
+            total_nodes = int(storage.x.size(0))
+            if hasattr(storage, 'batch') and storage.batch is not None and storage.batch.numel() == total_nodes:
+                storage.batch = storage.batch.to(self.device, dtype=torch.long)
+                continue
+            if hasattr(storage, 'ptr') and storage.ptr is not None and storage.ptr.numel() == batch_size + 1:
+                counts = (storage.ptr[1:] - storage.ptr[:-1]).to(self.device, dtype=torch.long)
+                storage.batch = torch.repeat_interleave(
+                    torch.arange(batch_size, device=self.device, dtype=torch.long),
+                    counts,
+                )
+            else:
+                if total_nodes % batch_size != 0:
+                    raise ValueError(
+                        f"无法为 {node_type} 推断 batch 向量: total_nodes={total_nodes}, batch_size={batch_size}"
+                    )
+                nodes_per_graph = total_nodes // batch_size
+                storage.batch = torch.arange(batch_size, device=self.device, dtype=torch.long).repeat_interleave(nodes_per_graph)
+            repaired += 1
+        return repaired
 
     @staticmethod
     def compute_gae_returns(
@@ -111,10 +164,10 @@ class PPOAgent:
         truncated: Optional[List[bool]] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """
-        计算 GAE 优势和 Critic 目标回报。
+        璁＄畻 GAE 浼樺娍鍜?Critic 鐩爣鍥炴姤銆?
 
-        truncated 表示 rollout 边界；遇到 terminal 或 truncated 都重置递推，
-        防止多个 APAL 环境轨迹拼接后优势估计跨边界泄漏。
+        truncated 琛ㄧず rollout 杈圭晫锛涢亣鍒?terminal 鎴?truncated 閮介噸缃€掓帹锛?
+        闃叉澶氫釜 APAL 鐜杞ㄨ抗鎷兼帴鍚庝紭鍔夸及璁¤法杈圭晫娉勬紡銆?
         """
         if truncated is None or len(truncated) != len(rewards):
             truncated = [False] * len(rewards)
@@ -145,9 +198,9 @@ class PPOAgent:
         clamp_abs: float = 20.0,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """
-        计算 PPO log_ratio 与数值安全 ratio。
+        璁＄畻 PPO log_ratio 涓庢暟鍊煎畨鍏?ratio銆?
 
-        不修改真实 current_logprob，只在 exp 前裁剪 log_ratio，避免极端概率比溢出。
+        涓嶄慨鏀圭湡瀹?current_logprob锛屽彧鍦?exp 鍓嶈鍓?log_ratio锛岄伩鍏嶆瀬绔鐜囨瘮婧㈠嚭銆?
         """
         log_ratio = current_logprob - old_logprob
         safe_log_ratio = torch.clamp(log_ratio, min=-clamp_abs, max=clamp_abs)
@@ -162,9 +215,9 @@ class PPOAgent:
         clip_range: float = 0.2,
     ) -> torch.Tensor:
         """
-        计算 PPO value clipping loss。
+        璁＄畻 PPO value clipping loss銆?
 
-        当 old_values 缺失时回退为普通 MSE，保持历史 Memory 兼容。
+        褰?old_values 缂哄け鏃跺洖閫€涓烘櫘閫?MSE锛屼繚鎸佸巻鍙?Memory 鍏煎銆?
         """
         value_losses = (state_values - returns).pow(2)
         if old_values is None:
@@ -177,21 +230,21 @@ class PPOAgent:
 
     def select_action(self, obs: HeteroData, mask_task: Optional[torch.Tensor] = None, mask_station_matrix: Optional[torch.Tensor] = None, mask_worker: Optional[torch.Tensor] = None, deterministic: bool = False, temperature: float = 1.0, is_eval: bool = False) -> Tuple[Tuple[int, int, List[int]], float, float, Optional[torch.Tensor]]:
         """
-        选择动作 (Select Action)。
+        閫夋嫨鍔ㄤ綔 (Select Action)銆?
         
         Args:
-            obs: 异构图观测数据 (HeteroData)
+            obs: 寮傛瀯鍥捐娴嬫暟鎹?(HeteroData)
             mask_task: [N] Bool Tensor, True=Invalid
             mask_station_matrix: [N, S] Bool Tensor, True=Invalid
             mask_worker: [W] Bool Tensor, True=Invalid (Global)
-            deterministic: 是否确定性选择 (ArgMax vs Sampling)
-            temperature: 采样温度，T越小越贪婪，T越大越随机，忽略当 deterministic=True 时
+            deterministic: 鏄惁纭畾鎬ч€夋嫨 (ArgMax vs Sampling)
+            temperature: 閲囨牱娓╁害锛孴瓒婂皬瓒婅椽濠紝T瓒婂ぇ瓒婇殢鏈猴紝蹇界暐褰?deterministic=True 鏃?
             
         Returns:
             action_tuple: (task_id, station_id, team_indices_list)
             action_logprob: float
             state_value: float
-            specific_station_mask: 用于 Memory 记录
+            specific_station_mask: 鐢ㄤ簬 Memory 璁板綍
         """
         no_mask = configs.ablation_no_mask
         
@@ -201,7 +254,7 @@ class PPOAgent:
             else:
                 self.optimizer.train()
         
-        # 决定当前激活的大脑 (Eval+EMA 时使用影子网络)
+        # 鍐冲畾褰撳墠婵€娲荤殑澶ц剳 (Eval+EMA 鏃朵娇鐢ㄥ奖瀛愮綉缁?
         if is_eval and getattr(self, 'use_ema', False) and hasattr(self, 'ema_policy'):
             active_policy = self.ema_policy
         else:
@@ -211,15 +264,15 @@ class PPOAgent:
             with self.autocast_context():
                 x_dict, global_context = active_policy(obs)
                 
-                # 使用安全的常量 -1e4（防止 FP16 下 -1e9/finfo 极小值在 autocast 期间溢出）
+                # 浣跨敤瀹夊叏鐨勫父閲?-1e4锛堥槻姝?FP16 涓?-1e9/finfo 鏋佸皬鍊煎湪 autocast 鏈熼棿婧㈠嚭锛?
                 mask_value = -1e4
                 
                 # ------------------
-                # 1. 选择工序 (Select Task)
+                # 1. 閫夋嫨宸ュ簭 (Select Task)
                 # ------------------
                 task_logits = active_policy.task_head(x_dict['task'], global_context, mask=mask_task if not no_mask else None)
             
-            # [Robustness] 检查并处理 NaN
+            # [Robustness] 妫€鏌ュ苟澶勭悊 NaN
             if torch.isnan(task_logits).any():
                 task_logits = torch.nan_to_num(task_logits, nan=mask_value)
             
@@ -247,13 +300,13 @@ class PPOAgent:
             t_idx = task_action.item()
             selected_task_emb = x_dict['task'][t_idx].unsqueeze(0) # [1, H]
             
-            # 获取任务的人数需求
+            # 鑾峰彇浠诲姟鐨勪汉鏁伴渶姹?
             raw_demand = obs['task'].x[t_idx, -1].item()
             demand = int(raw_demand)
             if demand < 1: demand = 1 # Safety clamp
             
             # ------------------
-            # 2. 选择站位 (Select Station)
+            # 2. 閫夋嫨绔欎綅 (Select Station)
             # ------------------
             specific_station_mask = None
             if mask_station_matrix is not None:
@@ -288,12 +341,12 @@ class PPOAgent:
                     station_logprob = station_dist.log_prob(station_action)
                 
             # ------------------
-            # 3. 选择工人 (Select Workers) - 自回归
+            # 3. 閫夋嫨宸ヤ汉 (Select Workers) - 鑷洖褰?
             # ------------------
             team_indices = []
             worker_logprobs = []
             
-            # 动态 Mask: 初始 Mask + 技能 Mask
+            # 鍔ㄦ€?Mask: 鍒濆 Mask + 鎶€鑳?Mask
             current_worker_mask = mask_worker.clone() if mask_worker is not None else torch.zeros(obs['worker'].num_nodes, dtype=torch.bool).to(self.device)
             
             worker_feats = obs['worker'].x
@@ -315,17 +368,17 @@ class PPOAgent:
 
             worker_embs = x_dict['worker'].unsqueeze(0)
             
-            # 加入迭代阈值和 Fallback 防止因掩码过度重叠发生死循环
+            # 鍔犲叆杩唬闃堝€煎拰 Fallback 闃叉鍥犳帺鐮佽繃搴﹂噸鍙犲彂鐢熸寰幆
             max_iter = demand * 2
             iter_cnt = 0
             
-            # 初始化团队记忆
+            # 鍒濆鍖栧洟闃熻蹇?
             current_team_emb = None 
             
             while len(team_indices) < demand and iter_cnt < max_iter:
                 iter_cnt += 1
                 
-                # 还有可选工人吗?
+                # 杩樻湁鍙€夊伐浜哄悧?
                 if current_worker_mask.all():
                     break
                 
@@ -345,7 +398,7 @@ class PPOAgent:
                      if not no_mask: worker_logits = worker_logits.masked_fill(current_worker_mask, mask_value)
                      
                      if (worker_logits <= mask_value * 0.99).all():
-                         break # 无法继续选人
+                         break # 鏃犳硶缁х画閫変汉
                      
                      if temperature != 1.0:
                          worker_logits = worker_logits / max(temperature, 1e-5)
@@ -358,25 +411,25 @@ class PPOAgent:
                 team_indices.append(w_idx)
                 worker_logprobs.append(w_lp)
                 
-                # 刷新已选团队表征记忆
+                # 鍒锋柊宸查€夊洟闃熻〃寰佽蹇?
                 selected_worker_feats = worker_embs[0, team_indices, :]
                 current_team_emb = selected_worker_feats.mean(dim=0, keepdim=True) # [1, H]
                 
-                # 更新 Mask (选过的人不能再选)
-                current_worker_mask = current_worker_mask.clone() # 确保不 原地修改 影响下一轮
+                # 鏇存柊 Mask (閫夎繃鐨勪汉涓嶈兘鍐嶉€?
+                current_worker_mask = current_worker_mask.clone() # 纭繚涓?鍘熷湴淇敼 褰卞搷涓嬩竴杞?
                 current_worker_mask[w_idx] = True
             
-            # [兜底逻辑] 若因过度竞争或死锁选不够人选
+            # [鍏滃簳閫昏緫] 鑻ュ洜杩囧害绔炰簤鎴栨閿侀€変笉澶熶汉閫?
             if len(team_indices) < demand:
                 if is_eval:
-                    # [Evaluation Strict Mode] 验证期间绝对不允许兜底作弊！
-                    # 如果选不够人，说明策略出现断层死锁，直接将失败上传以施加真实的验证集惩罚。
+                    # [Evaluation Strict Mode] 楠岃瘉鏈熼棿缁濆涓嶅厑璁稿厹搴曚綔寮婏紒
+                    # 濡傛灉閫変笉澶熶汉锛岃鏄庣瓥鐣ュ嚭鐜版柇灞傛閿侊紝鐩存帴灏嗗け璐ヤ笂浼犱互鏂藉姞鐪熷疄鐨勯獙璇侀泦鎯╃綒銆?
                     return None, 0.0, 0.0, None, True
                     
-                # [Zero-Fallback Enforcement] 原有的兜底机制已被彻底移除。
-                # 由于环境的 get_masks() 已经在物理和拓扑层面上保证了只有当满足 demand 人数（且技能、工位锁定状态都符合要求）时，
-                # 站位和任务才是合法的。如果在这里选不出足够的人，说明前置掩码与内层选人掩码存在逻辑脱节，或出现了未知的计算漏洞。
-                # 此时绝不可再凑数塞入假人或存入假概率，这会导致后期 update 产生爆炸的虚假 KL 并诱发一连串的崩溃！
+                # [Zero-Fallback Enforcement] 鍘熸湁鐨勫厹搴曟満鍒跺凡琚交搴曠Щ闄ゃ€?
+                # 鐢变簬鐜鐨?get_masks() 宸茬粡鍦ㄧ墿鐞嗗拰鎷撴墤灞傞潰涓婁繚璇佷簡鍙湁褰撴弧瓒?demand 浜烘暟锛堜笖鎶€鑳姐€佸伐浣嶉攣瀹氱姸鎬侀兘绗﹀悎瑕佹眰锛夋椂锛?
+                # 绔欎綅鍜屼换鍔℃墠鏄悎娉曠殑銆傚鏋滃湪杩欓噷閫変笉鍑鸿冻澶熺殑浜猴紝璇存槑鍓嶇疆鎺╃爜涓庡唴灞傞€変汉鎺╃爜瀛樺湪閫昏緫鑴辫妭锛屾垨鍑虹幇浜嗘湭鐭ョ殑璁＄畻婕忔礊銆?
+                # 姝ゆ椂缁濅笉鍙啀鍑戞暟濉炲叆鍋囦汉鎴栧瓨鍏ュ亣姒傜巼锛岃繖浼氬鑷村悗鏈?update 浜х敓鐖嗙偢鐨勮櫄鍋?KL 骞惰鍙戜竴杩炰覆鐨勫穿婧冿紒
                 raise RuntimeError(
                     f"FATAL DEADLOCK: Failed to select enough valid workers (needed {demand}, got {len(team_indices)}).\n"
                     f"The masking logic in environment get_masks() strictly guarantees worker sufficiency.\n"
@@ -387,14 +440,14 @@ class PPOAgent:
             total_worker_logprob = sum(worker_logprobs) if worker_logprobs else torch.tensor(0.0).to(self.device)
             
             action_logprob = task_logprob + station_logprob + total_worker_logprob
-            # 物理隔离 Critic 防止其巨大的 Value Error 梯度捣毁底层共享 GAT 拓扑特征
-            # 传入完整的 state (batch_data)，由于处于 with torch.no_grad() 下，此处无需 detach，直接前向提取价值。
+            # 鐗╃悊闅旂 Critic 闃叉鍏跺法澶х殑 Value Error 姊害鎹ｆ瘉搴曞眰鍏变韩 GAT 鎷撴墤鐗瑰緛
+            # 浼犲叆瀹屾暣鐨?state (batch_data)锛岀敱浜庡浜?with torch.no_grad() 涓嬶紝姝ゅ鏃犻渶 detach锛岀洿鎺ュ墠鍚戞彁鍙栦环鍊笺€?
             with self.autocast_context():
                 state_value = active_policy.get_value(obs, actor_x_dict_encoded=x_dict)
             
             action_tuple = (t_idx, station_action.item(), team_indices)
             
-            # 检查 action 对于 soft penalty 的有效性
+            # 妫€鏌?action 瀵逛簬 soft penalty 鐨勬湁鏁堟€?
             is_invalid_action = False
             if mask_task is not None and mask_task[t_idx].item():
                 is_invalid_action = True
@@ -418,16 +471,16 @@ class PPOAgent:
         is_eval: bool = False
     ) -> List[Tuple[Tuple[int, int, List[int]], float, float, Optional[torch.Tensor], bool]]:
         """
-        批量选择动作 (Batch Select Action)。
+        鎵归噺閫夋嫨鍔ㄤ綔 (Batch Select Action)銆?
         
         Args:
-            obs_list: 异构图观测数据列表 (List[HeteroData])
-            mask_task_list: 每个环境对应的 [N] Bool Tensor, True=Invalid
-            mask_station_matrix_list: 每个环境对应的 [N, S] Bool Tensor, True=Invalid
-            mask_worker_list: 每个环境对应的 [W] Bool Tensor, True=Invalid (Global)
-            deterministic: 是否确定性选择
-            temperature: 采样温度
-            is_eval: 是否是评估模式
+            obs_list: 寮傛瀯鍥捐娴嬫暟鎹垪琛?(List[HeteroData])
+            mask_task_list: 姣忎釜鐜瀵瑰簲鐨?[N] Bool Tensor, True=Invalid
+            mask_station_matrix_list: 姣忎釜鐜瀵瑰簲鐨?[N, S] Bool Tensor, True=Invalid
+            mask_worker_list: 姣忎釜鐜瀵瑰簲鐨?[W] Bool Tensor, True=Invalid (Global)
+            deterministic: 鏄惁纭畾鎬ч€夋嫨
+            temperature: 閲囨牱娓╁害
+            is_eval: 鏄惁鏄瘎浼版ā寮?
             
         Returns:
             results: List of Tuples containing (action_tuple, action_logprob, state_value, specific_station_mask, is_invalid_action)
@@ -441,7 +494,7 @@ class PPOAgent:
             else:
                 self.optimizer.train()
         
-        # 决定当前激活的大脑 (Eval+EMA 时使用影子网络)
+        # 鍐冲畾褰撳墠婵€娲荤殑澶ц剳 (Eval+EMA 鏃朵娇鐢ㄥ奖瀛愮綉缁?
         if is_eval and getattr(self, 'use_ema', False) and hasattr(self, 'ema_policy'):
             active_policy = self.ema_policy
         else:
@@ -451,16 +504,16 @@ class PPOAgent:
         results = []
 
         with torch.no_grad():
-            # 1. 批量打包异构图观测数据并送入 GPU，以 O(1) 复杂度运行 GNN 编码和 Critic 价值网络
+            # 1. 鎵归噺鎵撳寘寮傛瀯鍥捐娴嬫暟鎹苟閫佸叆 GPU锛屼互 O(1) 澶嶆潅搴﹁繍琛?GNN 缂栫爜鍜?Critic 浠峰€肩綉缁?
             batch_obs = Batch.from_data_list(obs_list).to(self.device)
             
             with self.autocast_context():
                 x_dict_batch, global_context_batch = active_policy(batch_obs)
                 state_values_batch = active_policy.get_value(batch_obs, actor_x_dict_encoded=x_dict_batch)
 
-            # 2. 逐个提取各环境的局部子图特征，在主进程执行轻量的 Pointer Head 自回归动作选择
+            # 2. 閫愪釜鎻愬彇鍚勭幆澧冪殑灞€閮ㄥ瓙鍥剧壒寰侊紝鍦ㄤ富杩涚▼鎵ц杞婚噺鐨?Pointer Head 鑷洖褰掑姩浣滈€夋嫨
             for i in range(batch_size):
-                # 依靠 PyG 的 .batch 索引对子图特征进行局部切分
+                # 渚濋潬 PyG 鐨?.batch 绱㈠紩瀵瑰瓙鍥剧壒寰佽繘琛屽眬閮ㄥ垏鍒?
                 task_mask = (batch_obs['task'].batch == i)
                 station_mask = (batch_obs['station'].batch == i)
                 worker_mask = (batch_obs['worker'].batch == i)
@@ -472,7 +525,7 @@ class PPOAgent:
                 global_context_i = global_context_batch[i].unsqueeze(0)
                 
                 # ------------------
-                # 2.1 选择工序 (Select Task)
+                # 2.1 閫夋嫨宸ュ簭 (Select Task)
                 # ------------------
                 m_task = mask_task_list[i].to(self.device) if mask_task_list[i] is not None else None
                 with self.autocast_context():
@@ -504,13 +557,13 @@ class PPOAgent:
                 t_idx = task_action.item()
                 selected_task_emb = task_embs[t_idx].unsqueeze(0) # [1, H]
                 
-                # 获取该任务的工人人数需求
+                # 鑾峰彇璇ヤ换鍔＄殑宸ヤ汉浜烘暟闇€姹?
                 raw_demand = obs_list[i]['task'].x[t_idx, -1].item()
                 demand = int(raw_demand)
                 if demand < 1: demand = 1
                 
                 # ------------------
-                # 2.2 选择站位 (Select Station)
+                # 2.2 閫夋嫨绔欎綅 (Select Station)
                 # ------------------
                 m_station = mask_station_matrix_list[i]
                 specific_station_mask = None
@@ -545,7 +598,7 @@ class PPOAgent:
                         station_logprob = station_dist.log_prob(station_action)
                 
                 # ------------------
-                # 2.3 选择工人 (Select Workers) - 自回归
+                # 2.3 閫夋嫨宸ヤ汉 (Select Workers) - 鑷洖褰?
                 # ------------------
                 team_indices = []
                 worker_logprobs = []
@@ -616,10 +669,10 @@ class PPOAgent:
                     current_worker_mask = current_worker_mask.clone()
                     current_worker_mask[w_idx] = True
                 
-                # 若因过度竞争或死锁选不够工人
+                # 鑻ュ洜杩囧害绔炰簤鎴栨閿侀€変笉澶熷伐浜?
                 if len(team_indices) < demand:
                     if is_eval:
-                        # 评估严格模式：直接记录失败状态
+                        # 璇勪及涓ユ牸妯″紡锛氱洿鎺ヨ褰曞け璐ョ姸鎬?
                         results.append((None, 0.0, 0.0, None, True))
                         continue
                     raise RuntimeError(
@@ -632,7 +685,7 @@ class PPOAgent:
                 state_value = state_values_batch[i].item()
                 action_tuple = (t_idx, station_action.item(), team_indices)
                 
-                # 检查 action 是否为无效动作
+                # 妫€鏌?action 鏄惁涓烘棤鏁堝姩浣?
                 is_invalid_action = False
                 if m_task is not None and m_task[t_idx].item():
                     is_invalid_action = True
@@ -649,22 +702,22 @@ class PPOAgent:
 
     def update(self, memory: Any, env: Any = None, current_ep: int = 1) -> Dict[str, float]:
         """
-        PPO 更新逻辑。
+        PPO 鏇存柊閫昏緫銆?
         
         Args:
-            memory: 存储轨迹的 Buffer
+            memory: 瀛樺偍杞ㄨ抗鐨?Buffer
             
         Returns:
-            metrics: dict, 用于 TensorBoard 记录
+            metrics: dict, 鐢ㄤ簬 TensorBoard 璁板綍
         """
-        # 1. 计算广义优势估计 (GAE - Generalized Advantage Estimation)
-        # 将 rewards 与 values 张量化以进行 GAE 计算
+        # 1. 璁＄畻骞夸箟浼樺娍浼拌 (GAE - Generalized Advantage Estimation)
+        # 灏?rewards 涓?values 寮犻噺鍖栦互杩涜 GAE 璁＄畻
         mem_rewards = memory.rewards
         mem_is_terminals = memory.is_terminals
         mem_is_truncated = getattr(memory, 'is_truncated', [False] * len(mem_rewards))
         
-        # 提取存储在 states 中的 state_values
-        # (这需要在 select_action 之后被记录下来，如果没有记录，回退为普通的 MC 回报加基线)
+        # 鎻愬彇瀛樺偍鍦?states 涓殑 state_values
+        # (杩欓渶瑕佸湪 select_action 涔嬪悗琚褰曚笅鏉ワ紝濡傛灉娌℃湁璁板綍锛屽洖閫€涓烘櫘閫氱殑 MC 鍥炴姤鍔犲熀绾?
         if hasattr(memory, 'values') and len(memory.values) == len(mem_rewards):
             advantages, rewards = self.compute_gae_returns(
                 rewards=mem_rewards,
@@ -675,7 +728,7 @@ class PPOAgent:
                 truncated=mem_is_truncated,
             )
         else:
-            # Fallback 到 Monte-Carlo + Advantage (如果缺少 Value 记录)
+            # Fallback 鍒?Monte-Carlo + Advantage (濡傛灉缂哄皯 Value 璁板綍)
             rewards = []
             discounted_reward = 0
             for reward, is_terminal, is_trunc in zip(reversed(mem_rewards), reversed(mem_is_terminals), reversed(mem_is_truncated)):
@@ -685,25 +738,25 @@ class PPOAgent:
                 rewards.insert(0, discounted_reward)
                 
             rewards = torch.tensor(rewards, dtype=torch.float32)
-            # 兼容处理
+            # 鍏煎澶勭悊
             advantages = rewards.clone()
             
-        # 归一化 Advantages 与 Returns (有助于长期负反馈环境的训练稳定性)
+        # 褰掍竴鍖?Advantages 涓?Returns (鏈夊姪浜庨暱鏈熻礋鍙嶉鐜鐨勮缁冪ǔ瀹氭€?
         if advantages.std() > 1e-7:
             advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-7)
         else:
             advantages = advantages - advantages.mean()
             
         # [CRITICAL FIX: Removed Return Normalization]
-        # 绝不应对 Critic 的 Target Returns 进行动态批次标准化，
-        # 否则每一轮 Update 的均值和方差都在变（移动靶），导致 Critic 永远无法收敛，产生巨大的梯度震荡。
-        # 我们改用配置中的静态系数缩小全局 reward。
+        # 缁濅笉搴斿 Critic 鐨?Target Returns 杩涜鍔ㄦ€佹壒娆℃爣鍑嗗寲锛?
+        # 鍚﹀垯姣忎竴杞?Update 鐨勫潎鍊煎拰鏂瑰樊閮藉湪鍙橈紙绉诲姩闈讹級锛屽鑷?Critic 姘歌繙鏃犳硶鏀舵暃锛屼骇鐢熷法澶х殑姊害闇囪崱銆?
+        # 鎴戜滑鏀圭敤閰嶇疆涓殑闈欐€佺郴鏁扮缉灏忓叏灞€ reward銆?
         
-        # 2. 准备 Batch 数据
+        # 2. 鍑嗗 Batch 鏁版嵁
         old_actions = memory.actions 
         old_logprobs = torch.tensor(memory.logprobs, dtype=torch.float32)
         
-        # Pad Team List (变长 -> 定长 Tensor)
+        # Pad Team List (鍙橀暱 -> 瀹氶暱 Tensor)
         max_team_size = max(len(a[2]) for a in old_actions) if old_actions else 1
         
         b_task = torch.tensor([a[0] for a in old_actions], dtype=torch.long)
@@ -719,6 +772,69 @@ class PPOAgent:
         # Attach targets to Data objects for Batching
         enable_gpu_batch = getattr(configs, 'enable_gpu_batch_rebuild', False) and env is not None
         N_samples = len(memory.states)
+        gpu_rebuild_fallback_count = 0
+        gpu_rebuild_fallback_messages = []
+
+        def _attach_update_targets(state, idx: int):
+            """为单个重建图绑定 PPO 更新所需字段。"""
+            state.y_task = b_task[idx].unsqueeze(0)
+            state.y_station = b_station[idx].unsqueeze(0)
+            state.y_team = b_team[idx].unsqueeze(0)
+            state.y_logprob = old_logprobs[idx].unsqueeze(0)
+            state.y_reward = rewards[idx].unsqueeze(0)
+            state.y_advantage = advantages[idx].unsqueeze(0)
+            if len(memory.values) > idx:
+                state.y_value = torch.tensor([memory.values[idx]], dtype=torch.float32)
+            if idx < len(memory.masks):
+                t_mask, s_mask, w_mask = memory.masks[idx]
+                state.y_task_mask = t_mask
+                state.y_station_mask = s_mask
+                state.y_worker_mask = w_mask
+            return state
+
+        def _build_cpu_rebuild_batch(batch_indices):
+            """GPU 快速重建不可用时，回退到逐 snapshot 的标准 CPU rebuild。"""
+            assert env is not None, "CPU rebuild fallback 需要可用的 APAL 环境实例"
+            batch_data_list = []
+            for raw_idx in batch_indices:
+                idx = int(raw_idx)
+                state = env.rebuild_state_from_snapshot(memory.states[idx])
+                batch_data_list.append(_attach_update_targets(state, idx))
+            return Batch.from_data_list(batch_data_list).to(self.device)
+
+        def _bind_gpu_batch_targets(batch, batch_indices):
+            """为 GPU 原地重建后的 Batch 绑定同一批 PPO 标签与 mask。"""
+            batch.y_task = b_task[batch_indices].to(self.device)
+            batch.y_station = b_station[batch_indices].to(self.device)
+            batch.y_team = b_team[batch_indices].to(self.device)
+            batch.y_logprob = old_logprobs[batch_indices].to(self.device)
+            batch.y_reward = rewards[batch_indices].to(self.device)
+            batch.y_advantage = advantages[batch_indices].to(self.device)
+            if len(memory.values) > 0:
+                b_vals = [memory.values[int(idx)] for idx in batch_indices]
+                batch.y_value = torch.tensor(b_vals, dtype=torch.float32, device=self.device)
+            if len(memory.masks) >= len(memory.states):
+                b_masks = [memory.masks[int(idx)] for idx in batch_indices]
+                batch.y_task_mask = torch.cat([m[0] for m in b_masks], dim=0).to(self.device)
+                batch.y_station_mask = torch.cat([m[1] for m in b_masks], dim=0).to(self.device)
+                batch.y_worker_mask = torch.cat([m[2] for m in b_masks], dim=0).to(self.device)
+            return batch
+
+        def _gpu_rebuild_or_cpu_fallback(snapshots_batch, batch_indices):
+            """GPU fast rebuild 失败时自动降级，避免训练在 batch.y_task 处崩溃。"""
+            nonlocal gpu_rebuild_fallback_count
+            try:
+                batch = self.gpu_graph_manager.batched_rebuild_on_gpu(snapshots_batch, env)
+                if batch is None:
+                    raise RuntimeError("GPUBatchGraphManager.batched_rebuild_on_gpu 杩斿洖 None")
+                return _bind_gpu_batch_targets(batch, batch_indices)
+            except Exception as exc:
+                gpu_rebuild_fallback_count += 1
+                if len(gpu_rebuild_fallback_messages) < 3:
+                    gpu_rebuild_fallback_messages.append(f"{type(exc).__name__}: {exc}")
+                if gpu_rebuild_fallback_count <= 3:
+                    print(f"WARNING: GPU batch rebuild failed; falling back to CPU rebuild for this PPO batch. Reason: {type(exc).__name__}: {exc}")
+                return _build_cpu_rebuild_batch(batch_indices)
         
         if not enable_gpu_batch:
             rebuilt_states = []
@@ -729,22 +845,7 @@ class PPOAgent:
                 rebuilt_states = memory.states
                 
             for i, state in enumerate(rebuilt_states):
-                state.y_task = b_task[i].unsqueeze(0)
-                state.y_station = b_station[i].unsqueeze(0)
-                state.y_team = b_team[i].unsqueeze(0) 
-                state.y_logprob = old_logprobs[i].unsqueeze(0)
-                state.y_reward = rewards[i].unsqueeze(0)
-                state.y_advantage = advantages[i].unsqueeze(0)
-                
-                # [Added] Load original state values for PPO Value Clipping
-                if len(memory.values) > i:
-                    state.y_value = torch.tensor([memory.values[i]], dtype=torch.float32)
-                
-                if i < len(memory.masks):
-                    t_mask, s_mask, w_mask = memory.masks[i]
-                    state.y_task_mask = t_mask
-                    state.y_station_mask = s_mask
-                    state.y_worker_mask = w_mask
+                _attach_update_targets(state, i)
             
             import os
             num_workers = 0 if os.name == 'nt' else 4
@@ -766,8 +867,12 @@ class PPOAgent:
         update_counts = 0
         approx_kls = []
         explained_vars = []
+        ratio_means = []
+        ratio_stds = []
+        clip_fractions = []
+        batch_vector_repair_count = 0
         
-        # 收集 batch 级 Critic 预测偏差与优势分布
+        # 鏀堕泦 batch 绾?Critic 棰勬祴鍋忓樊涓庝紭鍔垮垎甯?
         batch_pred_vals = []
         batch_target_rets = []
         batch_abs_errors = []
@@ -802,59 +907,27 @@ class PPOAgent:
                     dataset_ids = [snap.get('dataset_idx', 0) for snap in snapshots_batch]
                     worker_lens = [len(snap['worker_free_time']) for snap in snapshots_batch]
                     if len(set(dataset_ids)) > 1 or len(set(worker_lens)) > 1:
-                        # 兜底退回
-                        batch_data_list = []
-                        for idx in batch_idx:
-                            snap = memory.states[idx]
-                            state = env.rebuild_state_from_snapshot(snap)
-                            state.y_task = b_task[idx].unsqueeze(0)
-                            state.y_station = b_station[idx].unsqueeze(0)
-                            state.y_team = b_team[idx].unsqueeze(0)
-                            state.y_logprob = old_logprobs[idx].unsqueeze(0)
-                            state.y_reward = rewards[idx].unsqueeze(0)
-                            state.y_advantage = advantages[idx].unsqueeze(0)
-                            if len(memory.values) > idx:
-                                state.y_value = torch.tensor([memory.values[idx]], dtype=torch.float32)
-                            if idx < len(memory.masks):
-                                t_mask, s_mask, w_mask = memory.masks[idx]
-                                state.y_task_mask = t_mask
-                                state.y_station_mask = s_mask
-                                state.y_worker_mask = w_mask
-                            batch_data_list.append(state)
-                        batch = Batch.from_data_list(batch_data_list).to(self.device)
+                        batch = _build_cpu_rebuild_batch(batch_idx)
                     else:
-                        # GPU 原地覆写
-                        batch = self.gpu_graph_manager.batched_rebuild_on_gpu(snapshots_batch, env)
-                        
-                        # 直接在 GPU 上进行 Tensor 绑定
-                        batch.y_task = b_task[batch_idx].to(self.device)
-                        batch.y_station = b_station[batch_idx].to(self.device)
-                        batch.y_team = b_team[batch_idx].to(self.device)
-                        batch.y_logprob = old_logprobs[batch_idx].to(self.device)
-                        batch.y_reward = rewards[batch_idx].to(self.device)
-                        batch.y_advantage = advantages[batch_idx].to(self.device)
-                        
-                        if len(memory.values) > 0:
-                            b_vals = [memory.values[idx] for idx in batch_idx]
-                            batch.y_value = torch.tensor(b_vals, dtype=torch.float32, device=self.device)
-                            
-                        b_masks = [memory.masks[idx] for idx in batch_idx]
-                        batch.y_task_mask = torch.cat([m[0] for m in b_masks], dim=0).to(self.device)
-                        batch.y_station_mask = torch.cat([m[1] for m in b_masks], dim=0).to(self.device)
-                        batch.y_worker_mask = torch.cat([m[2] for m in b_masks], dim=0).to(self.device)
+                        batch = _gpu_rebuild_or_cpu_fallback(snapshots_batch, batch_idx)
+
                 else:
                     batch = item.to(self.device)
-                    # 领域随机化后 HeteroData 的 worker 数可能不同，
-                    # PyG DataLoader 产出裸 HeteroData 时缺少 .batch 属性，
-                    # 此时强制包装为 Batch 以确保 to_dense_batch 可用
+                    # 棰嗗煙闅忔満鍖栧悗 HeteroData 鐨?worker 鏁板彲鑳戒笉鍚岋紝
+                    # PyG DataLoader 浜у嚭瑁?HeteroData 鏃剁己灏?.batch 灞炴€э紝
+                    # 姝ゆ椂寮哄埗鍖呰涓?Batch 浠ョ‘淇?to_dense_batch 鍙敤
                     if not hasattr(batch['task'], 'batch'):
                         batch = Batch.from_data_list([batch]).to(self.device)
+                batch_vector_repair_count += self.ensure_hetero_batch_vectors(
+                    batch,
+                    batch_size=int(batch.y_task.view(-1).numel()) if hasattr(batch, 'y_task') else None,
+                )
                 
                 with self.autocast_context():
-                    # 当前策略的前向传播
+                    # 褰撳墠绛栫暐鐨勫墠鍚戜紶鎾?
                     x_dict, global_context = self.policy(batch)
                     
-                    # 独立骨干评估 state_values
+                    # 鐙珛楠ㄥ共璇勪及 state_values
                     state_values = self.policy.get_value(batch, actor_x_dict_encoded=x_dict).view(-1)
                     
                     # --- Re-evaluate LogProbs ---
@@ -862,7 +935,7 @@ class PPOAgent:
                     from torch_geometric.utils import to_dense_batch
                     task_x, p_mask = to_dense_batch(x_dict['task'], batch['task'].batch)
                     
-                    # 恢复 Mask
+                    # 鎭㈠ Mask
                     if hasattr(batch, 'y_task_mask'):
                         logical_task_mask, _ = to_dense_batch(batch.y_task_mask, batch['task'].batch)
                         combined_task_mask = logical_task_mask | (~p_mask)
@@ -953,7 +1026,7 @@ class PPOAgent:
                         
                         selected_feats = worker_x[valid_b_indices, valid_targets]
                         
-                        # 使用 clone() 保障 PyTorch 自动求导机制的连续性 (Gradient Preservation)
+                        # 浣跨敤 clone() 淇濋殰 PyTorch 鑷姩姹傚鏈哄埗鐨勮繛缁€?(Gradient Preservation)
                         next_team_emb_sum = team_emb_sum.clone()
                         next_team_cnt = team_cnt.clone()
                         
@@ -979,7 +1052,7 @@ class PPOAgent:
                         approx_kl = ((ratios - 1) - safe_log_ratio).mean()
                         epoch_kls.append(approx_kl.item())
     
-                    # 极简 KL 熔断机制 (Meltdown Protection)
+                    # 鏋佺畝 KL 鐔旀柇鏈哄埗 (Meltdown Protection)
                     loss_scale = 1.0
                     hard_limit = self.kl_early_stop
                     
@@ -996,12 +1069,18 @@ class PPOAgent:
                     exp_var = 1.0 - torch.var(b_reward - state_values.detach()) / (var_y + 1e-8)
                     explained_vars.append(exp_var.item())
                     
-                    # 动态衰减探索上限
+                    # 鍔ㄦ€佽“鍑忔帰绱笂闄?
                     progress = min(1.0, self.current_step / max(1, self.total_timesteps))
-                    curr_eps_clip = self.eps_clip - progress * (self.eps_clip - 0.05)
+                    eps_clip_end = float(getattr(configs, 'eps_clip_end', 0.05))
+                    curr_eps_clip = self.eps_clip - progress * (self.eps_clip - eps_clip_end)
                     
                     surr1 = ratios * b_adv
                     surr2 = torch.clamp(ratios, 1-curr_eps_clip, 1+curr_eps_clip) * b_adv
+                    with torch.no_grad():
+                        ratio_means.append(ratios.mean().item())
+                        ratio_stds.append(ratios.std(unbiased=False).item())
+                        clip_mask = torch.abs(ratios - 1.0) > curr_eps_clip
+                        clip_fractions.append(clip_mask.float().mean().item())
                     
                     policy_loss = -torch.min(surr1, surr2).mean()
                     
@@ -1026,18 +1105,18 @@ class PPOAgent:
                     )
                     value_loss = c_val * value_loss_raw
                     
-                    # 动态获取当前 batch 中各决策分支的最大动作维度以进行熵归一化
+                    # 鍔ㄦ€佽幏鍙栧綋鍓?batch 涓悇鍐崇瓥鍒嗘敮鐨勬渶澶у姩浣滅淮搴︿互杩涜鐔靛綊涓€鍖?
                     max_task_dim = float(task_logits.size(-1))
                     max_station_dim = float(station_logits.size(-1))
                     max_worker_dim = float(worker_x.size(1))
                     
-                    # 对各分支的熵分别在各自最大动作维度下采用对数尺度进行 [0, 1] 归一化
+                    # 瀵瑰悇鍒嗘敮鐨勭喌鍒嗗埆鍦ㄥ悇鑷渶澶у姩浣滅淮搴︿笅閲囩敤瀵规暟灏哄害杩涜 [0, 1] 褰掍竴鍖?
                     norm_task_entropy = task_entropy / math.log(max(2.0, max_task_dim))
                     norm_station_entropy = station_entropy / math.log(max(2.0, max_station_dim))
-                    # 团队工人的最大熵以选择 2 个工人为基底算作 2.0 倍的最大工人维数对数
+                    # 鍥㈤槦宸ヤ汉鐨勬渶澶х喌浠ラ€夋嫨 2 涓伐浜轰负鍩哄簳绠椾綔 2.0 鍊嶇殑鏈€澶у伐浜虹淮鏁板鏁?
                     norm_team_entropy = team_entropy / (math.log(max(2.0, max_worker_dim)) * 2.0)
                     
-                    # 设立分支解耦系数以独立控制和平衡各分支探索力度
+                    # 璁剧珛鍒嗘敮瑙ｈ€︾郴鏁颁互鐙珛鎺у埗鍜屽钩琛″悇鍒嗘敮鎺㈢储鍔涘害
                     c_ent_task = 1.0
                     c_ent_station = 1.5
                     c_ent_team = 0.5
@@ -1051,11 +1130,11 @@ class PPOAgent:
                     
                     loss = c_pol * policy_loss + value_loss + entropy_loss
                     
-                    # 应用软熔断缩放
+                    # 搴旂敤杞啍鏂缉鏀?
                     loss = loss * loss_scale
                     
                     # Backprop
-                    loss = loss / self.accumulation_steps # 归一化 Gradient
+                    loss = loss / self.accumulation_steps # 褰掍竴鍖?Gradient
                 
                 # Scaled Backprop
                 self.scaler.scale(loss).backward()
@@ -1063,12 +1142,12 @@ class PPOAgent:
                 if ((step_idx + 1) % self.accumulation_steps == 0) or (step_idx + 1 == num_batches):
                     self.scaler.unscale_(self.optimizer)
                     
-                    # 独立参数梯度裁剪
+                    # 鐙珛鍙傛暟姊害瑁佸壀
                     actor_params = [p for n, p in self.policy.named_parameters() if 'critic' not in n and 'attn' not in n]
                     critic_params = [p for n, p in self.policy.named_parameters() if 'critic' in n or 'attn' in n]
                     
                     torch.nn.utils.clip_grad_norm_(actor_params, max_norm=0.5)
-                    # 给 Critic 挂装远比 Actor 更薄弱的装甲，防止局部脉冲带崩全盘
+                    # 缁?Critic 鎸傝杩滄瘮 Actor 鏇磋杽寮辩殑瑁呯敳锛岄槻姝㈠眬閮ㄨ剦鍐插甫宕╁叏鐩?
                     torch.nn.utils.clip_grad_norm_(critic_params, max_norm=configs.clip_v_grad_norm)
                     
                     self.scaler.step(self.optimizer)
@@ -1077,7 +1156,7 @@ class PPOAgent:
                     
                     update_counts += 1
                 
-                # Log Stats (记录原始未缩放的 loss 用于诊断)
+                # Log Stats (璁板綍鍘熷鏈缉鏀剧殑 loss 鐢ㄤ簬璇婃柇)
                 avg_loss += (loss.item() / max(1e-8, loss_scale)) * self.accumulation_steps
                 avg_policy_loss += policy_loss.item()
                 avg_value_loss += value_loss_raw.item()
@@ -1087,7 +1166,7 @@ class PPOAgent:
                 avg_team_entropy += team_entropy.mean().item()
                 total_batches_diagnosed += 1
                 
-                # 记录 batch 级的预测偏差与优势分布，辅助细化 TensorBoard 诊断
+                # 璁板綍 batch 绾х殑棰勬祴鍋忓樊涓庝紭鍔垮垎甯冿紝杈呭姪缁嗗寲 TensorBoard 璇婃柇
                 with torch.no_grad():
                     batch_pred_vals.append(state_values.mean().item())
                     batch_target_rets.append(b_reward.mean().item())
@@ -1095,14 +1174,14 @@ class PPOAgent:
                     batch_adv_means.append(b_adv.mean().item())
                     batch_adv_stds.append(b_adv.std().item())
             
-            # 尽早触发 early stopping，防止退化
-            # 计算当前 epoch 的平均 KL
+            # 灏芥棭瑙﹀彂 early stopping锛岄槻姝㈤€€鍖?
+            # 璁＄畻褰撳墠 epoch 鐨勫钩鍧?KL
             curr_epoch_kl = sum(epoch_kls) / len(epoch_kls) if epoch_kls else 0.0
             
-            # 我们始终记录最后一轮未掐断的 KL 作为自适应引擎的参考
+            # 鎴戜滑濮嬬粓璁板綍鏈€鍚庝竴杞湭鎺愭柇鐨?KL 浣滀负鑷€傚簲寮曟搸鐨勫弬鑰?
             approx_kls = epoch_kls
             
-            # 如果偏离超过硬阈值，提前终止本次 Update 循环以保护模型
+            # 濡傛灉鍋忕瓒呰繃纭槇鍊硷紝鎻愬墠缁堟鏈 Update 寰幆浠ヤ繚鎶ゆā鍨?
             if curr_epoch_kl > self.kl_early_stop:
                 print(f"      -> Early stopping at epoch {i_epoch+1} due to reaching max KL: {curr_epoch_kl:.4f}")
                 break
@@ -1110,12 +1189,15 @@ class PPOAgent:
         if kl_exceeded_count > 0:
             print(f"      [KL Warning] {kl_exceeded_count}/{total_batches_diagnosed} batches exceeded KL threshold {self.kl_early_stop}. (Extreme Braking Applied)")
             
-        # (已移除冗杂的学习率下降逻辑，完全交给 Schedule-Free 或恒定 LR)
+        # (宸茬Щ闄ゅ啑鏉傜殑瀛︿範鐜囦笅闄嶉€昏緫锛屽畬鍏ㄤ氦缁?Schedule-Free 鎴栨亽瀹?LR)
         mean_kl = sum(approx_kls) / len(approx_kls) if approx_kls else 0.0
+        mean_ratio = sum(ratio_means) / len(ratio_means) if ratio_means else 1.0
+        std_ratio = sum(ratio_stds) / len(ratio_stds) if ratio_stds else 0.0
+        mean_clip_fraction = sum(clip_fractions) / len(clip_fractions) if clip_fractions else 0.0
         
         self.current_step += 1
         
-        # [EMA 更新] 每一轮外部 Update 结束（包括内部 k_epochs）后，由主模型向影子模型进行一次 Exponential Moving Averaging 同步
+        # [EMA 鏇存柊] 姣忎竴杞閮?Update 缁撴潫锛堝寘鎷唴閮?k_epochs锛夊悗锛岀敱涓绘ā鍨嬪悜褰卞瓙妯″瀷杩涜涓€娆?Exponential Moving Averaging 鍚屾
         if getattr(self, 'use_ema', False) and hasattr(self, 'ema_policy'):
             alpha = self.ema_decay
             with torch.no_grad():
@@ -1147,8 +1229,15 @@ class PPOAgent:
             'Critic/Advantage_Mean': mean_adv,
             'Critic/Advantage_Std': std_adv,
             'Policy/ApproxKL': mean_kl,
+            'Policy/ClipFraction': mean_clip_fraction,
+            'Policy/RatioMean': mean_ratio,
+            'Policy/RatioStd': std_ratio,
             'Policy/Meltdown_Count': kl_exceeded_count,
+            'PPO/GPURebuildFallbackCount': gpu_rebuild_fallback_count,
+            'PPO/BatchVectorRepairCount': batch_vector_repair_count,
             'Train/LearningRate': self.optimizer.param_groups[0]['lr'],
+            'Train/ActorLearningRate': self.optimizer.param_groups[0]['lr'],
+            'Train/CriticLearningRate': self.optimizer.param_groups[1]['lr'] if len(self.optimizer.param_groups) > 1 else self.optimizer.param_groups[0]['lr'],
             'Memory/Allocated_GB': memory_snapshot['allocated_gb'],
             'Memory/Reserved_GB': memory_snapshot['reserved_gb'],
         }
