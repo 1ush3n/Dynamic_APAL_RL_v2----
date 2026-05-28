@@ -209,7 +209,7 @@ class GPUBatchGraphManager:
         batch_template['task'].x[torch.arange(batch_size * num_tasks, device=t_device), flat_status + 1] = 1.0
         wait_t = torch.clamp(flat_mat_ready - flat_current_times_t, min=0.0)
         batch_template['task'].x[:, 17] = torch.log1p(wait_t / mean_task_time)
-        if batch_template['task'].x.size(1) >= 23 and len(baseline_starts) == batch_size:
+        if batch_template['task'].x.size(1) >= 24 and len(baseline_starts) == batch_size:
             flat_base_start = torch.tensor(np.concatenate(baseline_starts), dtype=torch.float32, device=t_device)
             flat_base_station = torch.tensor(np.concatenate(baseline_stations), dtype=torch.float32, device=t_device)
             flat_base_team = torch.tensor(np.concatenate(baseline_team_sizes), dtype=torch.float32, device=t_device)
@@ -221,6 +221,8 @@ class GPUBatchGraphManager:
             batch_template['task'].x[:, 20] = flat_base_team / max(1, num_workers)
             batch_template['task'].x[:, 21] = flat_base_frozen
             batch_template['task'].x[:, 22] = (flat_mat_ready > flat_reschedule_start + 1e-9).float()
+            delay_mask = (flat_current_times_t > flat_base_start + 1e-9) & (flat_status != 2)
+            batch_template['task'].x[:, 23] = ((flat_current_times_t - flat_base_start) / torch.clamp(flat_base_makespan, min=1e-6)) * delay_mask.float()
         
         # ② Worker 特征
         wait_w = torch.clamp(flat_free_time - flat_current_times_w, min=0.0)

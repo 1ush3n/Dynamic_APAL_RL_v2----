@@ -1195,10 +1195,11 @@ class AirLineEnv_Graph(gym.Env):
     def _fill_reschedule_task_features(self, task_x: torch.Tensor, *, current_time: float, task_release_ready: np.ndarray) -> None:
         if not getattr(configs, "enable_reschedule_mode", False):
             return
-        if task_x.size(1) < 23 or self.baseline_schedule is None:
+        if task_x.size(1) < 24 or self.baseline_schedule is None:
             return
         takt = max(1e-6, float(self.baseline_schedule.makespan))
-        task_x[:, 18:23] = 0.0
+        task_status_arr = self.task_status
+        task_x[:, 18:24] = 0.0
         for task_id, base_task in self.baseline_schedule.tasks.items():
             if task_id < 0 or task_id >= task_x.size(0):
                 continue
@@ -1207,6 +1208,8 @@ class AirLineEnv_Graph(gym.Env):
             task_x[task_id, 20] = float(len(base_task.team)) / max(1, self.num_workers)
             task_x[task_id, 21] = 1.0 if base_task.start <= self.reschedule_start_time + 1e-9 else 0.0
             task_x[task_id, 22] = 1.0 if task_release_ready[task_id] > self.reschedule_start_time + 1e-9 else 0.0
+            if current_time > base_task.start + 1e-9 and task_status_arr[task_id] != 2:
+                task_x[task_id, 23] = float(current_time - base_task.start) / takt
 
     def _get_observation(self):
         """
@@ -1375,13 +1378,19 @@ class AirLineEnv_Graph(gym.Env):
         snap_mat = snapshot.get('task_material_ready', np.zeros(ctx['num_tasks']))
         wait_times_t = np.maximum(0, snap_mat - snapshot['current_time'])
         task_x[:, 17] = torch.log1p(torch.tensor(wait_times_t, dtype=torch.float) / ctx['mean_task_time'])
-        if task_x.size(1) >= 23 and 'baseline_start' in snapshot:
+        if task_x.size(1) >= 24 and 'baseline_start' in snapshot:
             takt = max(1e-6, float(snapshot.get('baseline_makespan', 1.0)))
             task_x[:, 18] = torch.tensor((snapshot['baseline_start'] - snapshot['current_time']) / takt, dtype=torch.float)
             task_x[:, 19] = torch.tensor((snapshot['baseline_station'] + 1) / max(1, self.num_stations), dtype=torch.float)
             task_x[:, 20] = torch.tensor(snapshot['baseline_team_size'] / max(1, len(snapshot['worker_free_time'])), dtype=torch.float)
             task_x[:, 21] = torch.tensor(snapshot['baseline_frozen'], dtype=torch.float)
             task_x[:, 22] = torch.tensor((snap_mat > snapshot.get('reschedule_start_time', 0.0) + 1e-9).astype(float), dtype=torch.float)
+            cur_t = float(snapshot['current_time'])
+            snap_status = snapshot['task_status']
+            for task_id in range(task_x.size(0)):
+                base_start = float(snapshot['baseline_start'][task_id])
+                if cur_t > base_start + 1e-9 and snap_status[task_id] != 2:
+                    task_x[task_id, 23] = float(cur_t - base_start) / takt
         
         data['task'].x = task_x
         

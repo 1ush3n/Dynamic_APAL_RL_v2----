@@ -328,7 +328,7 @@ class EnvProxy:
         snap_mat = snapshot.get('task_material_ready', np.zeros(ctx['num_tasks']))
         wait_times_t = np.maximum(0, snap_mat - snapshot['current_time'])
         task_x[:, 17] = torch.log1p(torch.tensor(wait_times_t, dtype=torch.float) / ctx['mean_task_time'])
-        if task_x.size(1) >= 23 and 'baseline_start' in snapshot:
+        if task_x.size(1) >= 24 and 'baseline_start' in snapshot:
             snap_num_workers_for_task = len(snapshot['worker_free_time'])
             takt = max(1e-6, float(snapshot.get('baseline_makespan', 1.0)))
             task_x[:, 18] = torch.tensor((snapshot['baseline_start'] - snapshot['current_time']) / takt, dtype=torch.float)
@@ -336,6 +336,12 @@ class EnvProxy:
             task_x[:, 20] = torch.tensor(snapshot['baseline_team_size'] / max(1, snap_num_workers_for_task), dtype=torch.float)
             task_x[:, 21] = torch.tensor(snapshot['baseline_frozen'], dtype=torch.float)
             task_x[:, 22] = torch.tensor((snap_mat > snapshot.get('reschedule_start_time', 0.0) + 1e-9).astype(float), dtype=torch.float)
+            cur_t = float(snapshot['current_time'])
+            snap_status = snapshot['task_status']
+            for task_id in range(task_x.size(0)):
+                base_start = float(snapshot['baseline_start'][task_id])
+                if cur_t > base_start + 1e-9 and snap_status[task_id] != 2:
+                    task_x[task_id, 23] = float(cur_t - base_start) / takt
         
         data['task'].x = task_x
         
