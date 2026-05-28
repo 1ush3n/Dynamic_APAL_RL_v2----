@@ -11,7 +11,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from configs import Config, load_config_files
-from train import resolve_checkpoint_paths, write_best_model_meta
+from train import PROJECT_ROOT, resolve_checkpoint_paths, resolve_tensorboard_log_root, write_best_model_meta
 
 
 def test_layered_yaml_config_loads_into_flat_config() -> None:
@@ -91,3 +91,14 @@ def test_experiment_checkpoint_paths_and_best_model_meta_are_isolated(tmp_path: 
     assert '"episode": 7' in meta_text
     assert '"eval_makespan": 123.4' in meta_text
     assert "conf/experiment/initial_schedule.yaml" in meta_text
+
+
+def test_tensorboard_log_root_is_platform_specific(monkeypatch) -> None:
+    cfg = Config()
+    cfg.log_dir = "tf-logs"
+
+    monkeypatch.setattr("platform.system", lambda: "Linux")
+    assert resolve_tensorboard_log_root(cfg) == Path("/root/tf-logs")
+
+    monkeypatch.setattr("platform.system", lambda: "Windows")
+    assert resolve_tensorboard_log_root(cfg) == PROJECT_ROOT / "tf-logs"

@@ -4,21 +4,41 @@ import torch
 import math
 from torch_geometric.data import HeteroData
 from gymnasium import spaces
-import sys
 import os
 import pandas as pd
 import heapq
-import copy
 from typing import Tuple, List, Dict, Optional, Any
-
-# (Removed hardcoded sys.path.append to comply with standard project struct)
+from pathlib import Path
 
 from data_loader import load_data
 from configs import configs
 from core.event_engine import Event, EventType, EventQueue
 from core.action_masker import ActionMasker
+from utils.reschedule import (
+    BaselineSchedule,
+    RescheduleScenario,
+    calculate_reschedule_lower_bound,
+    calculate_stability_metrics,
+    load_baseline_schedule,
+    load_reschedule_scenario,
+    sample_task_delay_scenario,
+)
 
 Action = Tuple[int, int, List[int]]
+
+
+def _fill_station_macro_features(station_x: torch.Tensor, worker_locks: np.ndarray, is_free_bool: np.ndarray) -> None:
+    """填充站位宏观策略特征：维度 1=站位绑定工人比, 2=全局自由工人比, 3=站内可用工人比。
+    该函数被 _get_observation / rebuild_state_from_snapshot / vector_env 共享调用。"""
+    num_workers = len(worker_locks)
+    num_stations = station_x.shape[0]
+    global_mobile_count = np.sum(worker_locks == 0)
+    station_x[:, 2] = float(global_mobile_count) / num_workers
+    for s in range(num_stations):
+        bound_count = np.sum(worker_locks == s + 1)
+        station_x[s, 1] = float(bound_count) / num_workers
+        free_and_bound = np.sum((worker_locks == s + 1) & is_free_bool)
+        station_x[s, 3] = float(free_and_bound) / num_workers
 
 
 # ---------------------------------------------------------------------------
@@ -76,6 +96,11 @@ class AirLineEnv_Graph(gym.Env):
         
         # 事件队列 (Priority Queue Engine)
         self.event_queue = EventQueue(max_size=10000)
+        self.baseline_schedule: BaselineSchedule | None = None
+        self.reschedule_scenario: RescheduleScenario | None = None
+        self.reschedule_start_time = 0.0
+        self.reschedule_lower_bound = 0.0
+        self.reschedule_takt_feasible = True
         
     def _load_and_build_context(self, file_path):
         """预加载并将图骨架打包成上下文字典"""
@@ -174,6 +199,108 @@ class AirLineEnv_Graph(gym.Env):
         skills_col = self.task_static_feat[:, 1].squeeze().long()
         has_skill = self.full_worker_skill_matrix[w_all, skills_col[t_all]] == 1.0
         ctx['full_can_do_edge_index'] = torch.stack([w_all[has_skill], t_all[has_skill]])
+
+    def _resolve_project_path(self, path_like: str | Path) -> Path:
+        path = Path(path_like)
+        return path if path.is_absolute() else Path(__file__).resolve().parent / path
+
+    def _ensure_baseline_schedule(self) -> BaselineSchedule:
+        if self.baseline_schedule is not None:
+            return self.baseline_schedule
+        baseline_path = self._resolve_project_path(getattr(configs, "reschedule_baseline_schedule_path", "results/final_schedule.csv"))
+        baseline = load_baseline_schedule(baseline_path)
+        missing = set(range(self.num_tasks)) - set(baseline.tasks)
+        if missing:
+            sample = sorted(missing)[:5]
+            raise ValueError(f"baseline 调度缺少当前数据集任务: {sample}")
+        self.baseline_schedule = baseline
+        return baseline
+
+    def _build_reschedule_scenario(self, baseline: BaselineSchedule) -> RescheduleScenario:
+        scenario_path = str(getattr(configs, "reschedule_scenario_path", "") or "").strip()
+        if scenario_path:
+            return load_reschedule_scenario(self._resolve_project_path(scenario_path))
+        return sample_task_delay_scenario(
+            baseline,
+            rng=self.np_random,
+            min_start_ratio=float(getattr(configs, "reschedule_start_time_min_ratio", 0.15)),
+            max_start_ratio=float(getattr(configs, "reschedule_start_time_max_ratio", 0.65)),
+            task_prob=float(getattr(configs, "reschedule_delay_task_prob", 0.08)),
+            delay_min=float(getattr(configs, "reschedule_delay_min", 5.0)),
+            delay_max=float(getattr(configs, "reschedule_delay_max", 30.0)),
+        )
+
+    def _apply_reschedule_scenario(self) -> None:
+        baseline = self._ensure_baseline_schedule()
+        scenario = self._build_reschedule_scenario(baseline)
+        self.reschedule_scenario = scenario
+        self.reschedule_start_time = float(scenario.start_time)
+        self.current_time = self.reschedule_start_time
+
+        self.assigned_tasks = []
+        self.task_station_map = {}
+        self.task_end_times = -np.ones(self.num_tasks)
+        self.task_status.fill(0)
+        self.completed_preds = np.zeros(self.num_tasks, dtype=int)
+        self.worker_free_time = np.zeros(self.num_workers, dtype=float)
+        self.worker_locks = np.zeros(self.num_workers, dtype=int)
+        self.station_loads.fill(0.0)
+        self.station_wall_clock.fill(0.0)
+        self.station_task_finish_times = [[] for _ in range(self.num_stations)]
+        self.event_queue = EventQueue(max_size=10000)
+
+        for task_id, release_time in scenario.task_release_times.items():
+            if 0 <= task_id < self.num_tasks:
+                self.task_material_ready[task_id] = max(float(release_time), self.reschedule_start_time)
+                self.event_queue.push(Event(float(self.task_material_ready[task_id]), EventType.MATERIAL_ARRIVE, {'task_id': int(task_id)}))
+
+        for task_id, base_task in baseline.tasks.items():
+            if base_task.start > self.reschedule_start_time + 1e-9:
+                continue
+            if task_id < 0 or task_id >= self.num_tasks:
+                continue
+            team = [int(w) for w in base_task.team if int(w) < self.num_workers]
+            sid = int(base_task.station_id)
+            start = float(base_task.start)
+            end = float(base_task.end)
+            duration = max(0.0, end - start)
+            self.task_status[task_id] = 2
+            self.task_end_times[task_id] = end
+            self.task_station_map[task_id] = sid
+            self.assigned_tasks.append((task_id, sid, team, start, end))
+            if sid >= 0:
+                self.station_loads[sid] += duration * max(1, len(team))
+                self.station_wall_clock[sid] = max(self.station_wall_clock[sid], end)
+                if end > self.current_time + 1e-9:
+                    heapq.heappush(self.station_task_finish_times[sid], end)
+            for w in team:
+                self.worker_free_time[w] = max(self.worker_free_time[w], end)
+                if sid >= 0 and self.worker_locks[w] == 0:
+                    self.worker_locks[w] = sid + 1
+            if end > self.current_time + 1e-9:
+                self.event_queue.push(Event(end, EventType.TASK_FINISH, {'task_id': task_id, 'worker_ids': team, 'station_id': sid}))
+            else:
+                for succ in self.successors[task_id]:
+                    self.completed_preds[succ] += 1
+
+        for task_id in range(self.num_tasks):
+            if self.task_status[task_id] == 2:
+                continue
+            if self.completed_preds[task_id] == self.num_preds[task_id]:
+                self.task_status[task_id] = 1
+
+        durations_np = self.task_static_feat[:, 0].detach().cpu().numpy()
+        self.reschedule_lower_bound = calculate_reschedule_lower_bound(
+            baseline,
+            self.task_status,
+            durations_np,
+            self.task_material_ready,
+            current_time=self.current_time,
+            num_stations=self.num_stations,
+            station_slots=float(getattr(configs, "estimated_cmax_station_slots", 3.0)),
+        )
+        tolerance = float(getattr(configs, "reschedule_takt_tolerance", 1e-5))
+        self.reschedule_takt_feasible = self.reschedule_lower_bound <= baseline.makespan + tolerance
         
     def init_hetero_data(self):
         """
@@ -286,8 +413,9 @@ class AirLineEnv_Graph(gym.Env):
         self.base_data = data
         self.obs_data = None # 将在 reset 中 clone
         
-        # 预先分配静态底座张量，避免 step 过程中不断进行内存申请 (Task: 18 dims)
-        self.base_task_x = torch.zeros((self.num_tasks, 18))
+        # 预先分配静态底座张量；重调度模式会追加 baseline 参照特征。
+        task_feat_dim = max(18, int(getattr(configs, "task_feat_dim", 18)))
+        self.base_task_x = torch.zeros((self.num_tasks, task_feat_dim))
         # [Domain Randomization] 备份只读的基础工时分布，用于后续加噪
         # [Scale Invariance] 使用内生均值时间 T_base 进行归一化，而非硬编码 100.0
         self.base_durations = dur.clone() / self.mean_task_time  
@@ -512,6 +640,10 @@ class AirLineEnv_Graph(gym.Env):
         # [关键路径计算 (CPM)]
         # 用于后续计算 Blocking Penalty
         self.is_critical, _ = self._calculate_cpm()
+
+        if getattr(configs, "enable_reschedule_mode", False):
+            self._apply_reschedule_scenario()
+            self._advance_time()
         
         return self._get_observation()
 
@@ -685,12 +817,73 @@ class AirLineEnv_Graph(gym.Env):
         
         return max(curr_max, lower_bound)
 
+    def _reject_invalid_action(self, reason: str, details: Dict[str, Any]) -> Tuple[HeteroData, float, bool, Dict[str, Any]]:
+        """将违反 APAL 硬约束的动作拒绝在环境边界之外。"""
+        info = {'error': reason, 'invalid_action': True}
+        info.update(details)
+        reward = -50.0 * configs.reward_scale
+        if getattr(self, 'skip_obs_building', False):
+            return None, reward, False, info
+        return self._get_observation(), reward, False, info
+
+    def _validate_worker_team(self, task_id: int, station_id: int, team: List[int]) -> Optional[Dict[str, Any]]:
+        """校验正工时工序的派工人数、技能、重复工人与跨站锁定约束。"""
+        if task_id < 0 or task_id >= self.num_tasks:
+            return {'reason': 'invalid_task_id', 'task_id': task_id}
+        if self.task_status[task_id] != 1:
+            return {'reason': 'task_not_ready_or_already_fixed', 'task_id': task_id, 'status': int(self.task_status[task_id])}
+        if hasattr(self, 'task_material_ready') and self.task_material_ready[task_id] > self.current_time + 1e-9:
+            return {
+                'reason': 'task_release_time_not_reached',
+                'task_id': task_id,
+                'release_time': float(self.task_material_ready[task_id]),
+                'current_time': float(self.current_time),
+            }
+        if station_id < -1 or station_id >= self.num_stations:
+            return {'reason': 'invalid_station_id', 'station_id': station_id}
+
+        duration_raw = float(self.task_static_feat[task_id, 0].item())
+        if duration_raw <= 1e-5:
+            return None
+        if station_id < 0:
+            return {'reason': 'positive_duration_task_requires_station', 'task_id': task_id, 'station_id': station_id}
+
+        team = [int(w) for w in team]
+        demand = max(1, int(self.task_static_feat[task_id, 2].item()))
+        if len(team) < demand:
+            return {'reason': 'insufficient_workers', 'task_id': task_id, 'required': demand, 'actual': len(team)}
+        if len(team) != len(set(team)):
+            return {'reason': 'duplicate_workers', 'task_id': task_id, 'team': team}
+
+        req_skill = int(self.task_static_feat[task_id, 1].item())
+        for w in team:
+            if w < 0 or w >= self.num_workers:
+                return {'reason': 'worker_out_of_range', 'task_id': task_id, 'worker_id': w, 'num_workers': self.num_workers}
+            if self.worker_skill_matrix[w, req_skill] < 0.5:
+                return {'reason': 'worker_skill_mismatch', 'task_id': task_id, 'worker_id': w, 'skill': req_skill}
+            if self.worker_locks[w] != 0 and self.worker_locks[w] != station_id + 1:
+                return {
+                    'reason': 'worker_station_lock_mismatch',
+                    'task_id': task_id,
+                    'worker_id': w,
+                    'locked_station': int(self.worker_locks[w]),
+                    'target_station': station_id + 1,
+                }
+        return None
+
     def step(self, action: Action) -> Tuple[HeteroData, float, bool, Dict[str, Any]]:
         """
         执行一步动作。
         Action: (task_id, station_id, team_list)
         """
         task_id, station_id, team = action
+        task_id = int(task_id)
+        station_id = int(station_id)
+        team = [int(w) for w in team]
+
+        invalid = self._validate_worker_team(task_id, station_id, team)
+        if invalid is not None:
+            return self._reject_invalid_action(invalid['reason'], invalid)
         
         # 记录执行前的 makespan 与平衡差 (Telescoping Sum Calculation Base)
         # 变更为具备下界预测能力的 Cmax_est
@@ -821,6 +1014,33 @@ class AirLineEnv_Graph(gym.Env):
         
         # F. 终局结算 (Final Cleansing)
         done = (len(self.assigned_tasks) == self.num_tasks)
+        reschedule_info: dict[str, float] = {}
+        if done and getattr(configs, "enable_reschedule_mode", False) and self.baseline_schedule is not None:
+            final_makespan = float(np.max(self.station_wall_clock)) if len(self.station_wall_clock) > 0 else 0.0
+            stability = calculate_stability_metrics(
+                self.baseline_schedule,
+                self.assigned_tasks,
+                current_time=float(getattr(self, "reschedule_start_time", 0.0)),
+            )
+            takt = max(1e-6, float(self.baseline_schedule.makespan))
+            feasible_scale = 1.0 if self.reschedule_takt_feasible else float(getattr(configs, "reschedule_infeasible_stability_relax", 0.35))
+            start_pen = float(getattr(configs, "reschedule_stability_start_weight", 0.20)) * (stability["start_deviation_mean_h"] / takt)
+            station_pen = float(getattr(configs, "reschedule_stability_station_weight", 0.10)) * stability["station_change_rate"]
+            team_pen = float(getattr(configs, "reschedule_stability_team_weight", 0.05)) * stability["team_change_rate"]
+            takt_violation = max(0.0, final_makespan - takt)
+            takt_pen = float(getattr(configs, "reschedule_takt_violation_weight", 1.0)) * (takt_violation / takt)
+            stability_penalty = feasible_scale * (start_pen + station_pen + team_pen)
+            reward -= float((takt_pen + stability_penalty) * configs.reward_scale * 100.0)
+            reschedule_info = {
+                'reschedule_takt_h': float(takt),
+                'reschedule_takt_violation_h': float(takt_violation),
+                'reschedule_lower_bound_h': float(getattr(self, "reschedule_lower_bound", 0.0)),
+                'reschedule_takt_feasible': float(bool(getattr(self, "reschedule_takt_feasible", True))),
+                'reschedule_start_deviation_mean_h': stability["start_deviation_mean_h"],
+                'reschedule_station_change_rate': stability["station_change_rate"],
+                'reschedule_team_change_rate': stability["team_change_rate"],
+                'reschedule_stability_penalty': float(stability_penalty),
+            }
         
         # 收集物理诊断指标传回主进程，用于 TensorBoard 进行 Reward 分项拆解
         info = {
@@ -833,6 +1053,7 @@ class AirLineEnv_Graph(gym.Env):
             'worker_idle_ratio_before': float(worker_idle_ratio_before),
             'station_slot_vacancy_ratio_before': float(station_slot_vacancy_ratio_before),
         }
+        info.update(reschedule_info)
         if not getattr(configs, 'use_dense_progress_reward', False) and is_task_critical:
             info['critical_bonus'] = float(critical_bonus * configs.reward_scale)
             
@@ -971,6 +1192,22 @@ class AirLineEnv_Graph(gym.Env):
         """
         return ActionMasker(self).get_masks()
 
+    def _fill_reschedule_task_features(self, task_x: torch.Tensor, *, current_time: float, task_release_ready: np.ndarray) -> None:
+        if not getattr(configs, "enable_reschedule_mode", False):
+            return
+        if task_x.size(1) < 23 or self.baseline_schedule is None:
+            return
+        takt = max(1e-6, float(self.baseline_schedule.makespan))
+        task_x[:, 18:23] = 0.0
+        for task_id, base_task in self.baseline_schedule.tasks.items():
+            if task_id < 0 or task_id >= task_x.size(0):
+                continue
+            task_x[task_id, 18] = float(base_task.start - current_time) / takt
+            task_x[task_id, 19] = float(base_task.station_id + 1) / max(1, self.num_stations)
+            task_x[task_id, 20] = float(len(base_task.team)) / max(1, self.num_workers)
+            task_x[task_id, 21] = 1.0 if base_task.start <= self.reschedule_start_time + 1e-9 else 0.0
+            task_x[task_id, 22] = 1.0 if task_release_ready[task_id] > self.reschedule_start_time + 1e-9 else 0.0
+
     def _get_observation(self):
         """
         [Phase 3.1: O(1) In-place Observation]
@@ -987,6 +1224,11 @@ class AirLineEnv_Graph(gym.Env):
         # [Dynamic Events] 物料延迟到达特征写入第 [17] 维 (wait_time / mean_task_time)，使用对数归一化
         wait_times_t = np.maximum(0, self.task_material_ready - self.current_time)
         task_x[:, 17] = torch.log1p(torch.tensor(wait_times_t, dtype=torch.float) / self.mean_task_time)
+        self._fill_reschedule_task_features(
+            task_x,
+            current_time=float(self.current_time),
+            task_release_ready=self.task_material_ready,
+        )
         
         data['task'].x = task_x
         
@@ -1040,21 +1282,10 @@ class AirLineEnv_Graph(gym.Env):
             station_x[s, 4] = math.log1p(wait_time_s / self.mean_task_time)
             
         # [Feature Upgrade] Macro Strategic Features for Path Planning
-        global_mobile_count = np.sum(self.worker_locks == 0)
-        station_x[:, 2] = float(global_mobile_count) / self.num_workers
-        
-        for s in range(self.num_stations):
-            # bound workers ratio
-            bound_count = np.sum(self.worker_locks == s + 1)
-            station_x[s, 1] = float(bound_count) / self.num_workers
-            
-            # available stationed workers ratio
-            free_and_bound = np.sum((self.worker_locks == s + 1) & is_free_bool)
-            station_x[s, 3] = float(free_and_bound) / self.num_workers
+        _fill_station_macro_features(station_x, self.worker_locks, is_free_bool)
             
         data['station'].x = station_x
         
-        # 4. Dynamic Edges (Assigned To)
         # 4. Dynamic Edges (Assigned To)
         ts_src, ts_dst, tw_src, tw_dst = [], [], [], []
         for t_id, s_id, team, _, _ in self.assigned_tasks:
@@ -1086,7 +1317,7 @@ class AirLineEnv_Graph(gym.Env):
 
     def get_state_snapshot(self):
         """生成状态轻量级切片以存入 Buffer。不包含 can_do_edge_index（从 ctx 缓存读取）。"""
-        return {
+        snapshot = {
             'task_status': self.task_status.copy(),
             'worker_free_time': self.worker_free_time.copy(),
             'worker_locks': self.worker_locks.copy(),
@@ -1102,7 +1333,29 @@ class AirLineEnv_Graph(gym.Env):
             'worker_cumulative_work': self.worker_cumulative_work.copy(),
             'worker_fatigue_factor': self.worker_fatigue_factor.copy(),
             'worker_last_busy_end': self.worker_last_busy_end.copy(),
+            'reschedule_start_time': float(getattr(self, 'reschedule_start_time', 0.0)),
+            'reschedule_takt_feasible': bool(getattr(self, 'reschedule_takt_feasible', True)),
+            'reschedule_lower_bound': float(getattr(self, 'reschedule_lower_bound', 0.0)),
         }
+        if getattr(configs, "enable_reschedule_mode", False) and self.baseline_schedule is not None:
+            base_start = np.zeros(self.num_tasks, dtype=float)
+            base_station = -np.ones(self.num_tasks, dtype=int)
+            base_team_size = np.zeros(self.num_tasks, dtype=float)
+            base_frozen = np.zeros(self.num_tasks, dtype=float)
+            for task_id, base_task in self.baseline_schedule.tasks.items():
+                if 0 <= task_id < self.num_tasks:
+                    base_start[task_id] = float(base_task.start)
+                    base_station[task_id] = int(base_task.station_id)
+                    base_team_size[task_id] = float(len(base_task.team))
+                    base_frozen[task_id] = 1.0 if base_task.start <= self.reschedule_start_time + 1e-9 else 0.0
+            snapshot.update({
+                'baseline_makespan': float(self.baseline_schedule.makespan),
+                'baseline_start': base_start,
+                'baseline_station': base_station,
+                'baseline_team_size': base_team_size,
+                'baseline_frozen': base_frozen,
+            })
+        return snapshot
         
     def rebuild_state_from_snapshot(self, snapshot):
         """
@@ -1122,6 +1375,13 @@ class AirLineEnv_Graph(gym.Env):
         snap_mat = snapshot.get('task_material_ready', np.zeros(ctx['num_tasks']))
         wait_times_t = np.maximum(0, snap_mat - snapshot['current_time'])
         task_x[:, 17] = torch.log1p(torch.tensor(wait_times_t, dtype=torch.float) / ctx['mean_task_time'])
+        if task_x.size(1) >= 23 and 'baseline_start' in snapshot:
+            takt = max(1e-6, float(snapshot.get('baseline_makespan', 1.0)))
+            task_x[:, 18] = torch.tensor((snapshot['baseline_start'] - snapshot['current_time']) / takt, dtype=torch.float)
+            task_x[:, 19] = torch.tensor((snapshot['baseline_station'] + 1) / max(1, self.num_stations), dtype=torch.float)
+            task_x[:, 20] = torch.tensor(snapshot['baseline_team_size'] / max(1, len(snapshot['worker_free_time'])), dtype=torch.float)
+            task_x[:, 21] = torch.tensor(snapshot['baseline_frozen'], dtype=torch.float)
+            task_x[:, 22] = torch.tensor((snap_mat > snapshot.get('reschedule_start_time', 0.0) + 1e-9).astype(float), dtype=torch.float)
         
         data['task'].x = task_x
         
@@ -1181,8 +1441,7 @@ class AirLineEnv_Graph(gym.Env):
         snap_slots = snapshot.get('station_available_slots', np.full(self.num_stations, max_slots))
         station_x[:, 7] = torch.tensor(snap_slots, dtype=torch.float) / max_slots
         
-        global_mobile_count = np.sum(snap_locks == 0)
-        station_x[:, 2] = float(global_mobile_count) / snap_num_workers
+        _fill_station_macro_features(station_x, snap_locks, is_free_bool)
         
         # 重建站位槽位释放时间特征 (station_x[s, 4])
         station_finish_lists = [[] for _ in range(self.num_stations)]
@@ -1192,12 +1451,6 @@ class AirLineEnv_Graph(gym.Env):
                 
 
         for s in range(self.num_stations):
-            bound_count = np.sum(snap_locks == s + 1)
-            station_x[s, 1] = float(bound_count) / snap_num_workers
-            
-            free_and_bound = np.sum((snap_locks == s + 1) & is_free_bool)
-            station_x[s, 3] = float(free_and_bound) / snap_num_workers
-            
             # 计算槽位释放时间并应用对数归一化
             lst = station_finish_lists[s]
             lst.sort()

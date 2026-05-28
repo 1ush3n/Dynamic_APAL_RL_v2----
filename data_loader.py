@@ -233,10 +233,7 @@ def load_data(file_path):
     except nx.NetworkXNoCycle:
         pass # 图是 DAG，正常
     
-    print(f"[DataLoader] 已加载 {len(df)} 个工序.")
-    print(f"  根节点(Roots): {len(root_groups)}")
-    print(f"  子组节点(Subs): {len(tasks_in_sub)}")
-    print(f"  总边数(Edges): {len(edges)}")
+    print(f"[DataLoader] 已成功加载数据集：{len(df)} 个工序，{len(root_groups)} 个根节点，{len(tasks_in_sub)} 个子组，{len(edges)} 条边")
     
     return {
         'task_df': df,

@@ -13,7 +13,6 @@ from environment import AirLineEnv_Graph
 from configs import configs
 
 # 为终端输出添彩色
-import sys
 if sys.stdout.encoding != 'utf-8':
     try:
         import io

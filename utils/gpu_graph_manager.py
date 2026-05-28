@@ -104,6 +104,12 @@ class GPUBatchGraphManager:
         statuses = []
         mat_readies = []
         current_times = []
+        baseline_starts = []
+        baseline_stations = []
+        baseline_team_sizes = []
+        baseline_frozen = []
+        baseline_makespans = []
+        reschedule_start_times = []
         
         worker_free_times = []
         worker_locks = []
@@ -133,6 +139,13 @@ class GPUBatchGraphManager:
             
             statuses.append(snap['task_status'])
             mat_readies.append(snap.get('task_material_ready', np.zeros(num_tasks)))
+            if 'baseline_start' in snap:
+                baseline_starts.append(snap['baseline_start'])
+                baseline_stations.append(snap['baseline_station'])
+                baseline_team_sizes.append(snap['baseline_team_size'])
+                baseline_frozen.append(snap['baseline_frozen'])
+                baseline_makespans.append(float(snap.get('baseline_makespan', 1.0)))
+                reschedule_start_times.append(float(snap.get('reschedule_start_time', 0.0)))
             
             worker_free_times.append(snap['worker_free_time'])
             worker_locks.append(snap['worker_locks'])
@@ -196,6 +209,18 @@ class GPUBatchGraphManager:
         batch_template['task'].x[torch.arange(batch_size * num_tasks, device=t_device), flat_status + 1] = 1.0
         wait_t = torch.clamp(flat_mat_ready - flat_current_times_t, min=0.0)
         batch_template['task'].x[:, 17] = torch.log1p(wait_t / mean_task_time)
+        if batch_template['task'].x.size(1) >= 23 and len(baseline_starts) == batch_size:
+            flat_base_start = torch.tensor(np.concatenate(baseline_starts), dtype=torch.float32, device=t_device)
+            flat_base_station = torch.tensor(np.concatenate(baseline_stations), dtype=torch.float32, device=t_device)
+            flat_base_team = torch.tensor(np.concatenate(baseline_team_sizes), dtype=torch.float32, device=t_device)
+            flat_base_frozen = torch.tensor(np.concatenate(baseline_frozen), dtype=torch.float32, device=t_device)
+            flat_base_makespan = torch.tensor(baseline_makespans, dtype=torch.float32, device=t_device).repeat_interleave(num_tasks)
+            flat_reschedule_start = torch.tensor(reschedule_start_times, dtype=torch.float32, device=t_device).repeat_interleave(num_tasks)
+            batch_template['task'].x[:, 18] = (flat_base_start - flat_current_times_t) / torch.clamp(flat_base_makespan, min=1e-6)
+            batch_template['task'].x[:, 19] = (flat_base_station + 1.0) / max(1, num_stations)
+            batch_template['task'].x[:, 20] = flat_base_team / max(1, num_workers)
+            batch_template['task'].x[:, 21] = flat_base_frozen
+            batch_template['task'].x[:, 22] = (flat_mat_ready > flat_reschedule_start + 1e-9).float()
         
         # ② Worker 特征
         wait_w = torch.clamp(flat_free_time - flat_current_times_w, min=0.0)

@@ -78,6 +78,27 @@ class Config:
     material_delay_min: float = 5.0         # 最短延迟 (小时)
     material_delay_max: float = 40.0        # 最长延迟 (小时)
 
+    # ------------------
+    # 预测-反应式重调度 (Baseline-guided Rescheduling)
+    # ------------------
+    enable_reschedule_mode: bool = False
+    reschedule_baseline_schedule_path: str = "results/final_schedule.csv"
+    reschedule_baseline_model_path: str = "checkpoints/initial_schedule/bestmodel/best_model.pth"
+    reschedule_scenario_path: str = ""
+    reschedule_start_time_min_ratio: float = 0.15
+    reschedule_start_time_max_ratio: float = 0.65
+    reschedule_delay_task_prob: float = 0.08
+    reschedule_delay_min: float = 5.0
+    reschedule_delay_max: float = 30.0
+    reschedule_takt_tolerance: float = 1e-5
+    reschedule_stability_start_weight: float = 0.20
+    reschedule_stability_station_weight: float = 0.10
+    reschedule_stability_team_weight: float = 0.05
+    reschedule_takt_violation_weight: float = 1.0
+    reschedule_infeasible_stability_relax: float = 0.35
+    reschedule_warm_start: bool = True
+    reschedule_eval_num_scenarios: int = 4
+
     # ⑤ 工人疲劳衰减与恢复
     enable_worker_fatigue: bool = False     # 默认关闭
     fatigue_threshold_hours: float = 4.0    # 疲劳阈值 (连续工作N小时后效率开始衰减)

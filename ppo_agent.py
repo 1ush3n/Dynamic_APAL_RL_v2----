@@ -1,4 +1,3 @@
-# Cache flush stamp: 2026-05-23_14-55
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -107,6 +106,13 @@ class PPOAgent:
         gc.collect()
         if self.amp_device_type == "cuda" and torch.cuda.is_available():
             torch.cuda.empty_cache()
+
+    @staticmethod
+    def get_task_demand(task_x: torch.Tensor, task_idx: int) -> int:
+        """从 task 特征第 16 列读取 APAL 工序硬性需求人数。"""
+        assert task_x.dim() == 2 and task_x.size(1) > 16, f"task_x 形状异常: {tuple(task_x.shape)}"
+        demand = int(task_x[task_idx, 16].item())
+        return max(1, demand)
 
     def get_memory_snapshot(self) -> Dict[str, float]:
         """返回当前设备显存快照，单位为 GB；CPU 环境返回 0。"""
@@ -301,9 +307,7 @@ class PPOAgent:
             selected_task_emb = x_dict['task'][t_idx].unsqueeze(0) # [1, H]
             
             # 鑾峰彇浠诲姟鐨勪汉鏁伴渶姹?
-            raw_demand = obs['task'].x[t_idx, -1].item()
-            demand = int(raw_demand)
-            if demand < 1: demand = 1 # Safety clamp
+            demand = self.get_task_demand(obs['task'].x, t_idx)
             
             # ------------------
             # 2. 閫夋嫨绔欎綅 (Select Station)
@@ -558,9 +562,7 @@ class PPOAgent:
                 selected_task_emb = task_embs[t_idx].unsqueeze(0) # [1, H]
                 
                 # 鑾峰彇璇ヤ换鍔＄殑宸ヤ汉浜烘暟闇€姹?
-                raw_demand = obs_list[i]['task'].x[t_idx, -1].item()
-                demand = int(raw_demand)
-                if demand < 1: demand = 1
+                demand = self.get_task_demand(obs_list[i]['task'].x, t_idx)
                 
                 # ------------------
                 # 2.2 閫夋嫨绔欎綅 (Select Station)
@@ -1065,8 +1067,11 @@ class PPOAgent:
                     b_adv = batch.y_advantage.view(-1) if hasattr(batch, 'y_advantage') else (b_reward - state_values.detach())
                     
                     # Calculate Explained Variance
-                    var_y = torch.var(b_reward)
-                    exp_var = 1.0 - torch.var(b_reward - state_values.detach()) / (var_y + 1e-8)
+                    var_y = torch.var(b_reward, correction=0)
+                    if b_reward.numel() <= 1 or var_y <= 1e-8:
+                        exp_var = torch.tensor(0.0, device=b_reward.device)
+                    else:
+                        exp_var = 1.0 - torch.var(b_reward - state_values.detach(), correction=0) / (var_y + 1e-8)
                     explained_vars.append(exp_var.item())
                     
                     # 鍔ㄦ€佽“鍑忔帰绱笂闄?
@@ -1172,7 +1177,7 @@ class PPOAgent:
                     batch_target_rets.append(b_reward.mean().item())
                     batch_abs_errors.append(torch.abs(state_values - b_reward).mean().item())
                     batch_adv_means.append(b_adv.mean().item())
-                    batch_adv_stds.append(b_adv.std().item())
+                    batch_adv_stds.append(b_adv.std(unbiased=False).item())
             
             # 灏芥棭瑙﹀彂 early stopping锛岄槻姝㈤€€鍖?
             # 璁＄畻褰撳墠 epoch 鐨勫钩鍧?KL
@@ -1238,6 +1243,7 @@ class PPOAgent:
             'Train/LearningRate': self.optimizer.param_groups[0]['lr'],
             'Train/ActorLearningRate': self.optimizer.param_groups[0]['lr'],
             'Train/CriticLearningRate': self.optimizer.param_groups[1]['lr'] if len(self.optimizer.param_groups) > 1 else self.optimizer.param_groups[0]['lr'],
+            'Train/ScheduleFreeEnabled': 1.0 if self.use_schedule_free else 0.0,
             'Memory/Allocated_GB': memory_snapshot['allocated_gb'],
             'Memory/Reserved_GB': memory_snapshot['reserved_gb'],
         }
