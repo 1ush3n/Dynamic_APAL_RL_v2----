@@ -108,3 +108,186 @@ Dynamic_APAL_RL_v1/
 
 ### 4. `utils/verify_schedule.py` (规则验证器)
 利用**扫描线算法 (Sweep Line Algorithm)** 对生成的排程 CSV 进行严苛审计。它会逐一排查：任务拓扑图倒置、同一工人分身作业、无技能越权操作、以及超过物理卡位并发数等致命逻辑错误，确保模型产出的排单在实际工厂中 100% 落地可行。
+---
+
+## 实验与训练启动方法
+
+以下命令均默认在项目根目录执行。Windows 本机请优先使用 `rag_env` 的解释器：
+
+```powershell
+C:\Users\13575\miniconda3\envs\rag_env\python.exe
+```
+
+Linux 服务器如果已经进入对应环境，可直接使用：
+
+```bash
+python
+```
+
+### 1. 初始 APAL 调度训练
+
+用于训练无动态扰动的初始调度模型，动态事件关闭，保留必要的 APAL 约束与 PPO 训练闭环。输出目录按 `experiment_name=initial_schedule` 隔离。
+
+Windows：
+
+```powershell
+C:\Users\13575\miniconda3\envs\rag_env\python.exe train.py --config conf/experiment/initial_schedule.yaml
+```
+
+Linux：
+
+```bash
+python train.py --config conf/experiment/initial_schedule.yaml
+```
+
+断点恢复：
+
+```bash
+python train.py --config conf/experiment/initial_schedule.yaml --resume
+```
+
+主要产物：
+
+- `checkpoints/initial_schedule/latest_checkpoint.pth`
+- `checkpoints/initial_schedule/bestmodel/best_model.pth`
+- `checkpoints/initial_schedule/bestmodel/best_model_meta.json`
+- TensorBoard 日志：`tf-logs/initial_schedule_*` 或 Linux 下 `/root/tf-logs/initial_schedule_*`
+
+### 2. 生成初始调度 baseline
+
+重调度实验需要 `results/final_schedule.csv` 作为 baseline 初始计划。若该文件不存在，重调度训练会自动尝试用 `checkpoints/initial_schedule/bestmodel/best_model.pth` 生成。也可以手动生成：
+
+```bash
+python scripts/generate_schedule.py
+```
+
+注意：如果 `results/final_schedule.csv` 已存在，重调度训练会直接复用，不会自动覆盖。更换初始模型后，应先备份或删除旧 baseline，或修改 `reschedule_baseline_schedule_path` 指向新的 CSV。
+
+### 3. 预测-反应式重调度 PPO 训练
+
+用于训练以 baseline 为参照的 APAL 重调度策略。当前默认只处理工序 release 延迟场景，冻结已开始/已完成任务，按综合评分保存 best model。
+
+Windows：
+
+```powershell
+C:\Users\13575\miniconda3\envs\rag_env\python.exe train.py --config conf/experiment/reschedule_task_delay.yaml
+```
+
+Linux：
+
+```bash
+python train.py --config conf/experiment/reschedule_task_delay.yaml
+```
+
+断点恢复：
+
+```bash
+python train.py --config conf/experiment/reschedule_task_delay.yaml --resume
+```
+
+主要产物：
+
+- `checkpoints/reschedule_task_delay/latest_checkpoint.pth`
+- `checkpoints/reschedule_task_delay/bestmodel/best_model.pth`
+- `checkpoints/reschedule_task_delay/bestmodel/best_model_meta.json`
+- 固定验证场景：`results/reschedule_eval_scenarios.csv`
+
+重调度 best model 保存逻辑：
+
+- 每次评估都会覆盖保存 `latest_checkpoint.pth`
+- `best_model.pth` 只在 `eligible_rate=1.0` 且 `composite_score` 更低时保存
+- `composite_score` 越低越好
+
+### 4. GA 重调度基线评估
+
+GA 与 PPO 重调度使用同一个 baseline、同一个固定验证场景 CSV、同一个综合评分函数和同一套硬约束检查。
+
+推荐入口：
+
+```bash
+python scripts/evaluate_reschedule_ga.py --config conf/experiment/reschedule_task_delay.yaml --pop_size 30 --max_gen 20
+```
+
+快速 smoke：
+
+```bash
+python scripts/evaluate_reschedule_ga.py --config conf/experiment/reschedule_task_delay.yaml --pop_size 3 --max_gen 2 --num_runs 1
+```
+
+直接运行 GA 模块也可以：
+
+```bash
+python baselines/heuristic/reschedule_ga.py --config conf/experiment/reschedule_task_delay.yaml --pop_size 30 --max_gen 20
+```
+
+主要产物：
+
+- `results/reschedule_ga/reschedule_ga_eval.csv`
+
+对比 PPO 与 GA 时，应优先比较：
+
+- `avg_score` / `RescheduleEval/CompositeScore`：越低越好
+- `eligible_rate`：越高越好，最好为 `1.0`
+- `avg_makespan`
+- `score_makespan`
+- `score_balance`
+- `score_takt_violation`
+- `score_start_stability`
+- `score_station_change`
+- `score_team_change`
+
+### 5. 模型评估与排程导出
+
+评估已有模型：
+
+```bash
+python scripts/evaluate_model.py --model_path checkpoints/initial_schedule/bestmodel/best_model.pth --test_data data/283.csv --num_runs 3 --temperature 0.0
+```
+
+生成确定性调度 CSV：
+
+```bash
+python scripts/generate_schedule.py
+```
+
+输出：
+
+- `results/final_schedule.csv`
+- 评估脚本会额外导出 `results/eval_*_schedule.csv` 与甘特图
+
+### 6. 低风险回归验证
+
+基础数据、引擎与派工硬约束：
+
+```bash
+python -m pytest tests/test_data_loader.py tests/test_engine_and_mask.py tests/test_worker_demand_hard_constraint.py -q
+```
+
+重调度与 GA 基线：
+
+```bash
+python -m pytest tests/test_reschedule_task_delay.py tests/test_reschedule_ga.py -q
+```
+
+低显存 GPU 与 AMP 兼容：
+
+```bash
+python -m pytest tests/test_low_memory_gpu_safety.py tests/test_amp_cpu_compat.py -q
+```
+
+向量化环境安全：
+
+```bash
+python -m pytest tests/test_vector_env_rebuild.py tests/test_vector_env_safety.py -q
+```
+
+### 7. 配置入口说明
+
+- `conf/experiment/initial_schedule.yaml`：初始调度训练入口
+- `conf/experiment/reschedule_task_delay.yaml`：预测-反应式重调度训练与 GA 对比入口
+- `conf/env/initial_schedule.yaml`：关闭动态事件的初始调度环境配置
+- `conf/env/reschedule_task_delay.yaml`：重调度 release 延迟场景配置
+- `conf/hardware/windows_4060.yaml`：Windows RTX 4060 低显存配置
+- `conf/hardware/linux_server.yaml`：Linux 服务器并行配置
+
+---

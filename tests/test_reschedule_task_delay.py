@@ -102,6 +102,7 @@ def _reschedule_overrides(baseline_path: Path, scenario_path: Path) -> dict[str,
         {
             "reschedule_baseline_schedule_path": str(baseline_path),
             "reschedule_scenario_path": str(scenario_path),
+            "reschedule_eval_scenario_path": str(scenario_path),
             "data_file_path": str(PROJECT_ROOT / "data" / "283.csv"),
             "train_data_path_or_dir": str(PROJECT_ROOT / "data" / "283.csv"),
             "num_envs_windows": 1,
@@ -148,7 +149,8 @@ def test_reschedule_reset_freezes_started_tasks_and_adds_features(tmp_path: Path
         env = AirLineEnv_Graph(data_path_or_dir=str(PROJECT_ROOT / "data" / "283.csv"), seed=11)
         obs = env.reset(randomize_duration=False, randomize_workers=False, seed=11)
 
-        assert obs["task"].x.size(1) == 23
+        assert obs["task"].x.size(1) == configs.task_feat_dim
+        assert obs["task"].x.size(1) >= 23
         assert env.baseline_schedule is not None
         assert abs(env.baseline_schedule.makespan - float(df["End"].max())) < 1e-6
         frozen_ids = {int(row.TaskID) for row in df.itertuples() if float(row.Start) <= start_time + 1e-9}
@@ -209,10 +211,12 @@ def test_vector_env_child_process_receives_reschedule_config(tmp_path: Path) -> 
             masks, snapshots = vec_env.get_masks_and_snapshots_all()
             assert len(states) == 2
             assert len(masks) == 2
-            assert states[0]["task"].x.size(1) == 23
+            assert states[0]["task"].x.size(1) == configs.task_feat_dim
+            assert states[0]["task"].x.size(1) >= 23
             assert "baseline_start" in snapshots[0]
             rebuilt = vec_env.envs[0].rebuild_state_from_snapshot(snapshots[0])
-            assert rebuilt["task"].x.size(1) == 23
+            assert rebuilt["task"].x.size(1) == configs.task_feat_dim
+            assert rebuilt["task"].x.size(1) >= 23
             assert snapshots[0]["baseline_makespan"] == float(df["End"].max())
         finally:
             vec_env.close()
@@ -240,7 +244,8 @@ def test_gpu_batch_rebuild_preserves_reschedule_features(tmp_path: Path) -> None
         snapshots = [env.get_state_snapshot(), env.get_state_snapshot()]
         batch = GPUBatchGraphManager(torch.device("cpu")).batched_rebuild_on_gpu(snapshots, env)
 
-        assert batch["task"].x.size(1) == 23
+        assert batch["task"].x.size(1) == configs.task_feat_dim
+        assert batch["task"].x.size(1) >= 23
         assert batch["task"].x[:, 21].max().item() == 1.0
         assert batch["task"].x[:, 22].max().item() == 1.0
 
@@ -303,6 +308,14 @@ def test_evaluate_reschedule_model_reports_constraint_metrics(tmp_path: Path) ->
         assert metrics["demand_violation_count"] == 0.0
         assert metrics["duplicate_task_count"] == 0.0
         assert metrics["takt_h"] == float(df["End"].max())
+        assert "composite_score" in metrics
+        assert "eligible_rate" in metrics
+        assert "score_makespan" in metrics
+        assert "score_balance" in metrics
+        assert "score_takt_violation" in metrics
+        assert "score_start_stability" in metrics
+        assert "score_station_change" in metrics
+        assert "score_team_change" in metrics
         assert isinstance(schedule, list)
 
 

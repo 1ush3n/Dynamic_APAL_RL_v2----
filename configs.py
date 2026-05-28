@@ -85,6 +85,8 @@ class Config:
     reschedule_baseline_schedule_path: str = "results/final_schedule.csv"
     reschedule_baseline_model_path: str = "checkpoints/initial_schedule/bestmodel/best_model.pth"
     reschedule_scenario_path: str = ""
+    reschedule_eval_scenario_path: str = "results/reschedule_eval_scenarios.csv"
+    reschedule_eval_scenario_seed: int = 30300
     reschedule_start_time_min_ratio: float = 0.15
     reschedule_start_time_max_ratio: float = 0.65
     reschedule_delay_task_prob: float = 0.08

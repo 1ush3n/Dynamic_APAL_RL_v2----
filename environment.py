@@ -217,6 +217,9 @@ class AirLineEnv_Graph(gym.Env):
         return baseline
 
     def _build_reschedule_scenario(self, baseline: BaselineSchedule) -> RescheduleScenario:
+        forced = getattr(self, "_forced_reschedule_scenario", None)
+        if forced is not None:
+            return forced
         scenario_path = str(getattr(configs, "reschedule_scenario_path", "") or "").strip()
         if scenario_path:
             return load_reschedule_scenario(self._resolve_project_path(scenario_path))

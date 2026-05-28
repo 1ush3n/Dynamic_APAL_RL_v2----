@@ -38,7 +38,14 @@ from baselines.heuristic.baseline_ga import GeneticAlgorithmScheduler
 from utils.visualization import plot_gantt
 import random
 from utils.vector_env import VectorEnv, EnvCreator
-from utils.reschedule import calculate_stability_metrics
+from utils.reschedule import (
+    calculate_reschedule_composite_score,
+    calculate_stability_metrics,
+    load_baseline_schedule,
+    load_reschedule_scenarios,
+    sample_task_delay_scenario,
+    save_reschedule_scenarios,
+)
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 
@@ -85,13 +92,21 @@ def write_best_model_meta(
     *,
     episode: int,
     eval_makespan: float,
+    selection_metric: str = "eval_makespan",
+    best_score: float | None = None,
+    score_terms: dict[str, float] | None = None,
+    constraint_metrics: dict[str, float] | None = None,
     config_obj=configs,
 ) -> None:
     """保存 best model 的可追溯元数据，方便服务器和本机定位模型来源。"""
     meta_path.parent.mkdir(parents=True, exist_ok=True)
     meta = {
         "episode": int(episode),
+        "selection_metric": selection_metric,
         "eval_makespan": float(eval_makespan),
+        "best_score": None if best_score is None else float(best_score),
+        "score_terms": score_terms or {},
+        "constraint_metrics": constraint_metrics or {},
         "config_paths": list(getattr(config_obj, "config_paths", ())),
         "timestamp": datetime.now().isoformat(timespec="seconds"),
         "experiment_name": sanitize_experiment_name(getattr(config_obj, "experiment_name", "default")),
@@ -170,6 +185,37 @@ def load_warm_start_weights_with_input_expansion(model: torch.nn.Module, model_p
 
     model.load_state_dict(target_state, strict=True)
     return {"loaded_exact": loaded_exact, "loaded_expanded": loaded_expanded, "skipped": skipped}
+
+
+def ensure_reschedule_eval_scenarios_available(config_obj=configs) -> Path | None:
+    """确保重调度验证使用固定场景文件，而不是每次临时随机生成。"""
+    if not getattr(config_obj, "enable_reschedule_mode", False):
+        return None
+    scenario_path = resolve_workspace_path(getattr(config_obj, "reschedule_eval_scenario_path", "results/reschedule_eval_scenarios.csv"))
+    if scenario_path.exists():
+        return scenario_path
+
+    baseline_path = ensure_reschedule_baseline_available(config_obj)
+    if baseline_path is None:
+        return None
+    baseline = load_baseline_schedule(baseline_path)
+    num_scenarios = max(1, int(getattr(config_obj, "reschedule_eval_num_scenarios", 4)))
+    seed = int(getattr(config_obj, "reschedule_eval_scenario_seed", 30300))
+    scenarios = []
+    for idx in range(num_scenarios):
+        scenario = sample_task_delay_scenario(
+            baseline,
+            rng=np.random.RandomState(seed + idx),
+            min_start_ratio=float(getattr(config_obj, "reschedule_start_time_min_ratio", 0.15)),
+            max_start_ratio=float(getattr(config_obj, "reschedule_start_time_max_ratio", 0.65)),
+            task_prob=float(getattr(config_obj, "reschedule_delay_task_prob", 0.08)),
+            delay_min=float(getattr(config_obj, "reschedule_delay_min", 5.0)),
+            delay_max=float(getattr(config_obj, "reschedule_delay_max", 30.0)),
+        )
+        scenarios.append((f"eval_{idx:03d}", scenario))
+    save_reschedule_scenarios(scenario_path, scenarios)
+    print(f"固定重调度验证场景已生成: {scenario_path}")
+    return scenario_path
 
 # 设置全局随机种子
 def set_seed(seed=42):
@@ -701,11 +747,20 @@ def evaluate_reschedule_model(env, agent, num_runs=4, temperature=None, writer=N
     worker_utils, station_utils = [], []
     schedules = []
     constraint_rows = []
-    scenario_seeds = [30300 + i for i in range(max(1, int(num_runs)))]
+    score_rows = []
+    scenario_path = ensure_reschedule_eval_scenarios_available(configs)
+    if scenario_path is None:
+        scenario_items = []
+    else:
+        scenario_items = load_reschedule_scenarios(scenario_path)
+    if num_runs is not None:
+        scenario_items = scenario_items[: max(1, int(num_runs))]
 
     try:
-        for seed in scenario_seeds:
-            state = env.reset(randomize_duration=False, randomize_workers=False, seed=seed)
+        base_seed = int(getattr(configs, "reschedule_eval_scenario_seed", 30300))
+        for idx, (scenario_id, scenario) in enumerate(scenario_items):
+            setattr(env, "_forced_reschedule_scenario", scenario)
+            state = env.reset(randomize_duration=False, randomize_workers=False, seed=base_seed + idx)
             done = False
             total_reward = 0.0
             invalid_step_count = 0
@@ -755,9 +810,25 @@ def evaluate_reschedule_model(env, agent, num_runs=4, temperature=None, writer=N
                 schedule = []
 
             constraints = _compute_reschedule_constraint_metrics(env)
+            constraints["scenario_id"] = scenario_id
+            constraints["scenario_index"] = float(idx)
+            constraints["reschedule_start_time"] = float(scenario.start_time)
+            constraints["delayed_task_count"] = float(len(scenario.task_release_times))
             constraints["invalid_step_count"] = float(invalid_step_count)
             constraints["complete"] = float(complete)
+            score_result = calculate_reschedule_composite_score(
+                makespan=final_makespan,
+                balance_std=balance,
+                constraint_metrics=constraints,
+                config_obj=configs,
+                ideal_station_load=float(getattr(env, "ideal_station_load", 1.0)),
+            )
+            constraints["eligible"] = float(score_result.eligible)
+            constraints["composite_score"] = float(score_result.score)
+            constraints["selection_score"] = float(score_result.selection_score)
+            constraints.update(score_result.terms)
             constraint_rows.append(constraints)
+            score_rows.append(score_result)
             makespans.append(final_makespan)
             balances.append(balance)
             rewards.append(total_reward)
@@ -766,10 +837,15 @@ def evaluate_reschedule_model(env, agent, num_runs=4, temperature=None, writer=N
             station_utils.append(station_util)
             schedules.append(schedule)
     finally:
+        if hasattr(env, "_forced_reschedule_scenario"):
+            delattr(env, "_forced_reschedule_scenario")
         for key, value in backups.items():
             setattr(configs, key, value)
 
-    best_idx = int(np.argmin(makespans)) if makespans else 0
+    if score_rows:
+        best_idx = int(np.argmin([score.selection_score for score in score_rows]))
+    else:
+        best_idx = int(np.argmin(makespans)) if makespans else 0
     avg_metrics = {
         key: float(np.mean([row[key] for row in constraint_rows])) if constraint_rows else 0.0
         for key in [
@@ -784,6 +860,8 @@ def evaluate_reschedule_model(env, agent, num_runs=4, temperature=None, writer=N
             "missing_task_count",
             "invalid_step_count",
             "complete",
+            "reschedule_start_time",
+            "delayed_task_count",
             "takt_h",
             "takt_violation_h",
             "lower_bound_h",
@@ -791,8 +869,18 @@ def evaluate_reschedule_model(env, agent, num_runs=4, temperature=None, writer=N
             "start_deviation_mean_h",
             "station_change_rate",
             "team_change_rate",
+            "eligible",
+            "composite_score",
+            "selection_score",
+            "score_makespan",
+            "score_balance",
+            "score_takt_violation",
+            "score_start_stability",
+            "score_station_change",
+            "score_team_change",
         ]
     }
+    avg_metrics["eligible_rate"] = avg_metrics.get("eligible", 0.0)
 
     avg_makespan = float(np.mean(makespans))
     avg_balance = float(np.mean(balances))
@@ -807,10 +895,19 @@ def evaluate_reschedule_model(env, agent, num_runs=4, temperature=None, writer=N
         writer.add_scalar('RescheduleEval/Reward', avg_reward, current_ep)
         writer.add_scalar('RescheduleEval/WorkerUtil', avg_w_util, current_ep)
         writer.add_scalar('RescheduleEval/StationUtil', avg_s_util, current_ep)
+        writer.add_scalar('RescheduleEval/CompositeScore', avg_metrics.get("composite_score", 0.0), current_ep)
+        writer.add_scalar('RescheduleEval/EligibleRate', avg_metrics.get("eligible_rate", 0.0), current_ep)
+        writer.add_scalar('RescheduleEval/Score_Makespan', avg_metrics.get("score_makespan", 0.0), current_ep)
+        writer.add_scalar('RescheduleEval/Score_Balance', avg_metrics.get("score_balance", 0.0), current_ep)
+        writer.add_scalar('RescheduleEval/Score_TaktViolation', avg_metrics.get("score_takt_violation", 0.0), current_ep)
+        writer.add_scalar('RescheduleEval/Score_StartStability', avg_metrics.get("score_start_stability", 0.0), current_ep)
+        writer.add_scalar('RescheduleEval/Score_StationChange', avg_metrics.get("score_station_change", 0.0), current_ep)
+        writer.add_scalar('RescheduleEval/Score_TeamChange', avg_metrics.get("score_team_change", 0.0), current_ep)
         for key, value in avg_metrics.items():
             writer.add_scalar(f'RescheduleEval/{key}', value, current_ep)
 
     evaluate_reschedule_model.last_metrics = avg_metrics
+    evaluate_reschedule_model.last_scenario_metrics = constraint_rows
     return avg_makespan, avg_balance, avg_reward, best_sch, avg_duration, avg_w_util, avg_s_util
 
 # ---------------------------------------------------------------------------
@@ -852,6 +949,9 @@ def train(args):
         baseline_path = ensure_reschedule_baseline_available(configs)
         if baseline_path is not None:
             print(f"重调度 baseline: {baseline_path}")
+        eval_scenario_path = ensure_reschedule_eval_scenarios_available(configs)
+        if eval_scenario_path is not None:
+            print(f"固定重调度验证场景: {eval_scenario_path}")
         
         # 1. 初始化环境
         data_path = resolve_workspace_path(configs.data_file_path if configs.data_file_path else Path("data") / "3182.csv")
@@ -978,6 +1078,7 @@ def train(args):
         
         # 最佳模型记录
         best_makespan = float('inf')
+        best_reschedule_score = float('inf')
         best_model_dir = checkpoint_paths["best_model_dir"]
         best_model_dir.mkdir(parents=True, exist_ok=True)
         best_model_path = checkpoint_paths["best_model_path"]
@@ -1400,18 +1501,45 @@ def train(args):
                 
                 reporter.add_record(ep, makespan, balance, w_util, s_util, best_sch, eval_reward)
                 
-                print(f"Epoch {ep:04d} [EVAL] | Makespan: {makespan:.2f} \t| Balance Std: {balance:.2f} \t| W-Util: {w_util*100:.1f}% \t| S-Util: {s_util*100:.1f}%")
+                print(f"Epoch {ep:04d} [EVAL] | Mk={makespan:.2f} | Bal={balance:.2f} | WUtil={w_util*100:.1f}% | SUtil={s_util*100:.1f}%")
                 if res_metrics:
+                    scenario_metrics = getattr(evaluate_reschedule_model, "last_scenario_metrics", [])
+                    eligible_count = int(round(res_metrics.get("eligible_rate", 0.0) * max(1, len(scenario_metrics))))
                     print(
-                        "      -> [Reschedule] "
-                        f"Takt={res_metrics.get('takt_h', 0.0):.2f}, "
-                        f"Violation={res_metrics.get('takt_violation_h', 0.0):.2f}, "
-                        f"StartDev={res_metrics.get('start_deviation_mean_h', 0.0):.2f}, "
-                        f"FrozenErr={res_metrics.get('frozen_violation_count', 0.0):.0f}, "
-                        f"ReleaseErr={res_metrics.get('release_violation_count', 0.0):.0f}, "
-                        f"PrecErr={res_metrics.get('precedence_violation_count', 0.0):.0f}, "
-                        f"Complete={res_metrics.get('complete', 0.0):.2f}"
+                        "  [Resched] "
+                        f"score={res_metrics.get('composite_score', 0.0):.4f} "
+                        f"elig={eligible_count}/{len(scenario_metrics)} "
+                        f"takt={res_metrics.get('takt_h', 0.0):.1f} "
+                        f"tv={res_metrics.get('takt_violation_h', 0.0):.2f} "
+                        f"sd={res_metrics.get('start_deviation_mean_h', 0.0):.2f} "
+                        f"sc={res_metrics.get('station_change_rate', 0.0):.3f} "
+                        f"tc={res_metrics.get('team_change_rate', 0.0):.3f} "
+                        f"terms=({res_metrics.get('score_makespan', 0.0):.3f},"
+                        f"{res_metrics.get('score_balance', 0.0):.3f},"
+                        f"{res_metrics.get('score_takt_violation', 0.0):.3f},"
+                        f"{res_metrics.get('score_start_stability', 0.0):.3f},"
+                        f"{res_metrics.get('score_station_change', 0.0):.3f},"
+                        f"{res_metrics.get('score_team_change', 0.0):.3f})"
                     )
+                    bad_rows = [row for row in scenario_metrics if float(row.get("eligible", 0.0)) < 1.0]
+                    for row in bad_rows[:3]:
+                        print(
+                            "  [BadScenario] "
+                            f"{row.get('scenario_id', '?')} "
+                            f"score={row.get('composite_score', 0.0):.4f} "
+                            f"mk={row.get('makespan', 0.0):.2f} "
+                            f"c={row.get('complete', 0.0):.0f} "
+                            f"viol=fz{row.get('frozen_violation_count', 0.0):.0f}/"
+                            f"rel{row.get('release_violation_count', 0.0):.0f}/"
+                            f"pre{row.get('precedence_violation_count', 0.0):.0f}/"
+                            f"wo{row.get('worker_overlap_violation_count', 0.0):.0f}/"
+                            f"slot{row.get('station_slot_violation_count', 0.0):.0f}/"
+                            f"skill{row.get('skill_violation_count', 0.0):.0f}/"
+                            f"dem{row.get('demand_violation_count', 0.0):.0f}/"
+                            f"dup{row.get('duplicate_task_count', 0.0):.0f}/"
+                            f"miss{row.get('missing_task_count', 0.0):.0f}/"
+                            f"inv{row.get('invalid_step_count', 0.0):.0f}"
+                        )
                 
                 # 记录 Station Attention Weights
                 # 监控 Critic 的注意力分布 (Gaze Variance)
@@ -1441,16 +1569,45 @@ def train(args):
                 torch.save(save_dict, checkpoint_path)
                 
                 # Save Best
-                if makespan < best_makespan:
+                if getattr(configs, "enable_reschedule_mode", False):
+                    current_score = float(res_metrics.get("composite_score", float("inf")))
+                    can_save_best = bool(res_metrics.get("eligible_rate", 0.0) >= 1.0 - 1e-9 and current_score < best_reschedule_score)
+                else:
+                    current_score = makespan
+                    can_save_best = bool(makespan < best_makespan)
+
+                if can_save_best:
                     best_makespan = makespan
+                    if getattr(configs, "enable_reschedule_mode", False):
+                        best_reschedule_score = current_score
                     torch.save(agent.policy.state_dict(), best_model_path)
                     write_best_model_meta(
                         best_model_meta_path,
                         episode=ep,
                         eval_makespan=best_makespan,
+                        selection_metric="reschedule_composite_score" if getattr(configs, "enable_reschedule_mode", False) else "eval_makespan",
+                        best_score=current_score if getattr(configs, "enable_reschedule_mode", False) else None,
+                        score_terms={
+                            key: float(res_metrics.get(key, 0.0))
+                            for key in [
+                                "score_makespan",
+                                "score_balance",
+                                "score_takt_violation",
+                                "score_start_stability",
+                                "score_station_change",
+                                "score_team_change",
+                            ]
+                        },
+                        constraint_metrics=res_metrics if getattr(configs, "enable_reschedule_mode", False) else {},
                         config_obj=configs,
                     )
-                    print(f"NNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNew Best Model Saved! Makespan: {best_makespan}")
+                    if getattr(configs, "enable_reschedule_mode", False):
+                        print(
+                            "NNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNN"
+                            f"New Best Reschedule Model Saved! Score: {best_reschedule_score:.6f}, Makespan: {best_makespan:.2f}"
+                        )
+                    else:
+                        print(f"NNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNew Best Model Saved! Makespan: {best_makespan}")
                     
                     # [Real-time Tracer] 实时快照抓拍最好成绩的排单策略
                     trace_dir = model_dir / "eval_traces"
