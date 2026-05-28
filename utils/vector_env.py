@@ -303,6 +303,7 @@ class EnvProxy:
         消除了 PPO 训练更新阶段高频通信带来的带宽和延迟延迟。
         """
         from configs import configs
+        from environment import _fill_station_macro_features
         
         ctx_idx = snapshot.get('dataset_idx', 0)
         ctx = self.dataset_pool[ctx_idx]
