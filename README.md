@@ -291,3 +291,14 @@ python -m pytest tests/test_vector_env_rebuild.py tests/test_vector_env_safety.p
 - `conf/hardware/linux_server.yaml`：Linux 服务器并行配置
 
 ---
+python scripts/evaluate_model.py \
+  --model_path checkpoints/initial_schedule/bestmodel/best_model.pth \
+  --test_data data/283.csv \
+  --num_runs 3 \
+  --temperature 0.0
+
+python scripts/evaluate_reschedule_model.py \
+  --config conf/experiment/reschedule_task_delay.yaml \
+  --model_path checkpoints/reschedule_task_delay/bestmodel/best_model.pth \
+  --num_runs 3 \
+  --output_dir results/reschedule_ppo_eval

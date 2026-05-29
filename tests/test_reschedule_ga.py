@@ -23,6 +23,7 @@ from utils.reschedule import calculate_reschedule_composite_score
 def test_reschedule_ga_entrypoints_are_syntax_valid() -> None:
     py_compile.compile(str(PROJECT_ROOT / "baselines" / "heuristic" / "reschedule_ga.py"), doraise=True)
     py_compile.compile(str(PROJECT_ROOT / "scripts" / "evaluate_reschedule_ga.py"), doraise=True)
+    py_compile.compile(str(PROJECT_ROOT / "scripts" / "evaluate_reschedule_model.py"), doraise=True)
 
 
 def test_reschedule_composite_score_uses_normalized_terms() -> None:
