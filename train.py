@@ -969,7 +969,7 @@ def train(args):
             num_envs = configs.num_envs_windows
         start_method = getattr(configs, 'vector_env_start_method', 'auto')
         if start_method == "auto":
-            start_method = "forkserver" if plat == "Linux" else "spawn"
+            start_method = "fork" if plat == "Linux" else "spawn"
         print(f"初始化 DPPO 向量化环境，并行数量: {num_envs} (平台: {plat}, start_method: {start_method})")
         from utils.vector_env import EnvCreator
         make_env = EnvCreator(str(train_dir), seed_offset=42)

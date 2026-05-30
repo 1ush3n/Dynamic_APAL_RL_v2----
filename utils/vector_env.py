@@ -1,5 +1,6 @@
 import copy
 import multiprocessing as mp
+import os
 from typing import Callable, List, Tuple, Any, Optional
 import numpy as np
 import torch
@@ -34,6 +35,12 @@ def _worker(conn, make_env_fn: Callable[[int], Any], index: int):
     运行在独立子进程中的环境步进循环。
     通过 Pipe 与主进程的 EnvProxy 通信，避免主进程 GIL 争用。
     """
+    cpu_count = os.cpu_count() or 4
+    os.environ["OMP_NUM_THREADS"] = str(cpu_count)
+    os.environ["MKL_NUM_THREADS"] = str(cpu_count)
+    os.environ["OPENBLAS_NUM_THREADS"] = str(cpu_count)
+    torch.set_num_threads(cpu_count)
+    torch.set_num_interop_threads(min(4, cpu_count // 2))
     try:
         env = make_env_fn(index)
     except Exception as e:
