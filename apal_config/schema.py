@@ -20,6 +20,13 @@ class Config:
     n_w_max: int = 100                   # 工人池总上限 (最大可配置的工人数量，固定池容量)
     n_w_min: int = 60                    # 每回合训练随机抽取的最小工人数 (Domain Randomization)
     n_w: int = 80                        # 每回合训练抽取的最大工人数，及验证(Eval)阶段固定的工人数
+    worker_scaling_mode: str = "task_power"   # 缩放模式：fixed / task_power
+    worker_base_count: int = 40               # 缩放公式基数
+    worker_scale_coef: float = 2.4            # 缩放系数
+    worker_scale_alpha: float = 0.65          # 幂指数 (0 < alpha < 1)
+    worker_min_count: int = 40                # 下界
+    worker_max_count: int = 260               # 上界
+    worker_train_random_ratio: float = 0.10   # 训练时额外随机浮动比例 ±10%
     max_slots_per_station: int = 3       # 每站位同时执行的最大工序数（物理工位槽）
     
     # ------------------

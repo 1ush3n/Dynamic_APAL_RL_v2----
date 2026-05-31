@@ -289,10 +289,72 @@ python -m pytest tests/test_vector_env_rebuild.py tests/test_vector_env_safety.p
 - `conf/experiment/reschedule_task_delay.yaml`：预测-反应式重调度训练与 GA 对比入口
 - `conf/env/initial_schedule.yaml`：关闭动态事件的初始调度环境配置
 - `conf/env/reschedule_task_delay.yaml`：重调度 release 延迟场景配置
+- `conf/hardware/batchsize_staircase.yaml`：GPU 显存标定阶梯函数（见第 9 节）
 - `conf/hardware/windows_4060.yaml`：Windows RTX 4060 低显存配置
 - `conf/hardware/linux_server.yaml`：Linux 服务器并行配置
 
----
+### 8. 工人数次线性缩放
+
+为了避免所有数据集共用固定工人数导致小图资源过剩、大图资源不足，系统根据工序数量**自动计算**合理的工人数。
+
+**缩放公式**：
+
+```
+N_workers = clamp(40 + 2.4 × num_tasks^0.65, 40, 260)
+```
+
+训练时额外叠加 ±10% 随机扰动以增强泛化性。评估时使用精确计算值（`random_ratio=0.0`）。
+
+效果示例：
+
+| 数据集 | num_tasks | 计算工人数 |
+|--------|----------:|-----------:|
+| 283.csv | 283 | ≈130 |
+| 680.csv | 680 | ≈200 |
+| 2338.csv | 2338 | 260 (上限) |
+| 3182.csv | 3182 | 260 (上限) |
+
+配置位于 `conf/env/apal_default.yaml`：
+
+```yaml
+worker_scaling_mode: task_power
+worker_base_count: 40
+worker_scale_coef: 2.4
+worker_scale_alpha: 0.65
+worker_min_count: 40
+worker_max_count: 260
+worker_train_random_ratio: 0.10
+```
+
+### 9. Batch Size 阶梯函数与标定
+
+不同规模的异构图在 PPO 更新时消耗的显存差异巨大。通过 GPU 标定测试生成**阶梯函数**，训练时自动根据 `num_tasks` 选择安全的 `batch_size`，避免 OOM 崩溃。
+
+**标定命令**（更换 GPU 型号后必须重新运行）：
+
+```bash
+python tests/test_batchsize_calibration.py
+```
+
+输出：
+
+- `results/batchsize_calibration.json`（可编程读取）
+- 终端汇总表格 + 推荐阶梯函数
+
+**当前服务器标定结果**（`conf/hardware/batchsize_staircase.yaml`）：
+
+```
+tasks ≤  317  →  batch_size = 32
+tasks ≤ 1050  →  batch_size = 16
+tasks ≤ 2150  →  batch_size = 8
+tasks ≤ 3617  →  batch_size = 4
+```
+
+训练时 `agent.update()` 前会自动调用 `compute_batch_size_from_staircase(env.num_tasks)`，TensorBoard 中 `Train/UpdateBatchSize` 可实时监控。
+
+### 10. 评估已有模型
+
+```bash
 python scripts/evaluate_model.py \
   --model_path checkpoints/initial_schedule/bestmodel/best_model.pth \
   --test_data data/283.csv \
@@ -304,8 +366,9 @@ python scripts/evaluate_reschedule_model.py \
   --model_path checkpoints/reschedule_task_delay/bestmodel/best_model.pth \
   --num_runs 3 \
   --output_dir results/reschedule_ppo_eval
+```
 
-### 9. 重调度偏差可视化
+### 11. 重调度偏差可视化
 
 用于把 baseline 初始计划与 PPO 重调度结果画在同一张图中，并导出逐任务偏差明细。
 
