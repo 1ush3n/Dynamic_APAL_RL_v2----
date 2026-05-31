@@ -28,6 +28,12 @@ from utils.vector_env import EnvCreator, VectorEnv
 pytestmark = pytest.mark.vector_safe
 
 
+def test_vector_env_worker_thread_auto_resolution() -> None:
+    assert VectorEnv._resolve_worker_threads("auto", num_envs=2) >= 1
+    assert VectorEnv._resolve_worker_threads(3, num_envs=2) == 3
+    assert VectorEnv._resolve_worker_threads("bad", num_envs=2) >= 1
+
+
 def _pick_simple_actions(obs_list, masks_list):
     actions = []
     for obs, masks in zip(obs_list, masks_list):
@@ -77,8 +83,11 @@ def test_vector_env_two_process_lifecycle_low_memory() -> None:
     vec_env = None
     with temporary_config(configs, overrides):
         make_env = EnvCreator(str(PROJECT_ROOT / "data" / "283.csv"), seed_offset=200)
-        vec_env = VectorEnv(make_env, num_envs=2)
+        vec_env = VectorEnv(make_env, num_envs=2, worker_threads=1)
         try:
+            assert vec_env.worker_threads == 1
+            assert len(vec_env.worker_audits) == 2
+            assert all(str(audit.get("omp_num_threads")) == "1" for audit in vec_env.worker_audits)
             obs_list = vec_env.reset_all(randomize_duration=False, randomize_workers=False)
             assert len(obs_list) == 2
             assert all(env.num_tasks is not None for env in vec_env.envs)

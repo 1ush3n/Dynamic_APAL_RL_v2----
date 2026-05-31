@@ -30,17 +30,23 @@ class EnvCreator:
         return AirLineEnv_Graph(data_path_or_dir=self.data_path_or_dir, seed=self.seed_offset + index)
 
 
-def _worker(conn, make_env_fn: Callable[[int], Any], index: int):
+def _worker(conn, make_env_fn: Callable[[int], Any], index: int, worker_threads: int):
     """
     运行在独立子进程中的环境步进循环。
     通过 Pipe 与主进程的 EnvProxy 通信，避免主进程 GIL 争用。
     """
-    cpu_count = os.cpu_count() or 4
-    os.environ["OMP_NUM_THREADS"] = str(cpu_count)
-    os.environ["MKL_NUM_THREADS"] = str(cpu_count)
-    os.environ["OPENBLAS_NUM_THREADS"] = str(cpu_count)
-    torch.set_num_threads(cpu_count)
-    torch.set_num_interop_threads(min(4, cpu_count // 2))
+    worker_threads = max(1, int(worker_threads))
+    os.environ["OMP_NUM_THREADS"] = str(worker_threads)
+    os.environ["MKL_NUM_THREADS"] = str(worker_threads)
+    os.environ["OPENBLAS_NUM_THREADS"] = str(worker_threads)
+    try:
+        torch.set_num_threads(worker_threads)
+    except RuntimeError:
+        pass
+    try:
+        torch.set_num_interop_threads(max(1, min(4, worker_threads)))
+    except RuntimeError:
+        pass
     try:
         env = make_env_fn(index)
     except Exception as e:
@@ -56,6 +62,14 @@ def _worker(conn, make_env_fn: Callable[[int], Any], index: int):
         'ideal_makespan': getattr(env, 'ideal_makespan', None),
         'mean_task_time': getattr(env, 'mean_task_time', None),
         'dataset_pool': getattr(env, 'dataset_pool', None),
+        'worker_audit': {
+            'pid': os.getpid(),
+            'worker_threads_config': worker_threads,
+            'torch_num_threads': torch.get_num_threads(),
+            'omp_num_threads': os.environ.get("OMP_NUM_THREADS", ""),
+            'mkl_num_threads': os.environ.get("MKL_NUM_THREADS", ""),
+            'openblas_num_threads': os.environ.get("OPENBLAS_NUM_THREADS", ""),
+        },
     }
     conn.send(("INIT_OK", init_info))
 
@@ -471,11 +485,23 @@ class VectorEnv:
         num_envs: int = 4,
         max_workers: Any = None,
         start_method: Optional[str] = None,
+        worker_threads: Any = "auto",
     ):
         self.num_envs = num_envs
         self.closed = False
         self.start_method = start_method
         self._mp_ctx = mp.get_context(start_method) if start_method else mp.get_context()
+        self.worker_threads = self._resolve_worker_threads(worker_threads, num_envs)
+        self.worker_audits: List[dict] = []
+        print(
+            "[VectorEnv] "
+            f"start_method={start_method or mp.get_start_method(allow_none=True) or 'default'} "
+            f"num_envs={num_envs} os_cpu_count={os.cpu_count() or 1} "
+            f"worker_threads={self.worker_threads} "
+            f"parent_env_threads={{OMP:{os.environ.get('OMP_NUM_THREADS', '')}, "
+            f"MKL:{os.environ.get('MKL_NUM_THREADS', '')}, "
+            f"OPENBLAS:{os.environ.get('OPENBLAS_NUM_THREADS', '')}}}"
+        )
         
         # 创建双向管道
         self.parent_conns, self.child_conns = zip(*[self._mp_ctx.Pipe() for _ in range(num_envs)])
@@ -483,7 +509,7 @@ class VectorEnv:
         # 启动守护子进程
         self.processes = []
         for i in range(num_envs):
-            p = self._mp_ctx.Process(target=_worker, args=(self.child_conns[i], make_env_fn, i), daemon=True)
+            p = self._mp_ctx.Process(target=_worker, args=(self.child_conns[i], make_env_fn, i, self.worker_threads), daemon=True)
             self.processes.append(p)
             p.start()
             
@@ -495,9 +521,28 @@ class VectorEnv:
                 proxy = EnvProxy(self.parent_conns[i], i)
                 proxy.update_static_properties(info)
                 self.envs.append(proxy)
+                audit = info.get('worker_audit', {})
+                self.worker_audits.append(audit)
+                print(
+                    "[VectorEnv worker] "
+                    f"idx={i} pid={audit.get('pid')} "
+                    f"torch_threads={audit.get('torch_num_threads')} "
+                    f"OMP={audit.get('omp_num_threads')} "
+                    f"MKL={audit.get('mkl_num_threads')} "
+                    f"OPENBLAS={audit.get('openblas_num_threads')}"
+                )
             else:
                 self.close()
                 raise RuntimeError(f"Failed to initialize environment in worker {i}: {info}")
+
+    @staticmethod
+    def _resolve_worker_threads(worker_threads: Any, num_envs: int) -> int:
+        if worker_threads is None or str(worker_threads).lower() == "auto":
+            return max(1, (os.cpu_count() or 1) // max(1, int(num_envs)))
+        try:
+            return max(1, int(worker_threads))
+        except (TypeError, ValueError):
+            return max(1, (os.cpu_count() or 1) // max(1, int(num_envs)))
 
     def reset_all(self, randomize_duration: bool = False, randomize_workers: bool = False) -> List[Any]:
         """异步广播复位指令并同步收集子图状态"""
