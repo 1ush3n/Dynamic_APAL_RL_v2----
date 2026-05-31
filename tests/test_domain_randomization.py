@@ -21,7 +21,7 @@ ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT_DIR)
 
 import configs
-from configs import Config
+from configs import Config, compute_worker_count
 from environment import AirLineEnv_Graph
 
 TOTAL_TESTS = 0
@@ -51,14 +51,17 @@ def test_worker_pool_random_sampling():
     env = AirLineEnv_Graph(data_path_or_dir=DATA, seed=42)
     env.reset(randomize_workers=True)
 
-    check(40 <= env.num_workers <= 80,
-          f"num_workers in [40,80] after randomization (got {env.num_workers})")
+    check(
+        configs.configs.worker_min_count <= env.num_workers <= int(configs.configs.worker_max_count * (1.0 + configs.configs.worker_train_random_ratio) + 1),
+        f"num_workers in [{configs.configs.worker_min_count},{int(configs.configs.worker_max_count * (1.0 + configs.configs.worker_train_random_ratio))}] after randomization (got {env.num_workers})"
+    )
     check(env.worker_skill_matrix.shape[0] == env.num_workers,
           "worker_skill_matrix matches num_workers")
 
     env.reset(randomize_workers=False)
-    check(env.num_workers == 80,
-          f"num_workers == n_w (80) when randomize_workers=False (got {env.num_workers})")
+    expected_eval = compute_worker_count(env.num_tasks, random_ratio=0.0)
+    check(env.num_workers == expected_eval,
+          f"num_workers == compute_worker_count({env.num_tasks}) when randomize_workers=False (got {env.num_workers}, expected {expected_eval})")
 
 
 def test_duration_randomization():
