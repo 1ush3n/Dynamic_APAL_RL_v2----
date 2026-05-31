@@ -1,0 +1,17 @@
+# batch_size 阶梯函数（由 tests/test_batchsize_calibration.py 标定生成）
+# 用法：训练时根据 env.num_tasks 自动选择安全 batch_size
+# 重新标定命令：python tests/test_batchsize_calibration.py
+#
+# GPU: AutoDL 服务器 (24GB VRAM)
+# 标定日期: 2026-05-31
+# 注意：更换 GPU 型号后必须重新标定！
+
+batchsize_staircase:
+  - max_tasks: 317
+    batch_size: 32
+  - max_tasks: 1050
+    batch_size: 16
+  - max_tasks: 2150
+    batch_size: 8
+  - max_tasks: 3617
+    batch_size: 4

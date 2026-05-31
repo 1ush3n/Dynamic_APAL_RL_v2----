@@ -453,10 +453,20 @@ class AirLineEnv_Graph(gym.Env):
         # ====================
         # [Domain Randomization] Worker Pool Sampling
         # ====================
+        from configs import compute_worker_count
+
         if randomize_workers:
-            min_w = configs.n_w_min
-            max_w = configs.n_w
-            self.num_workers = self.np_random.randint(min_w, max_w + 1)
+            self.num_workers = compute_worker_count(
+                self.num_tasks,
+                mode=configs.worker_scaling_mode,
+                base=configs.worker_base_count,
+                scale_coef=configs.worker_scale_coef,
+                alpha=configs.worker_scale_alpha,
+                min_count=configs.worker_min_count,
+                max_count=configs.worker_max_count,
+                random_ratio=configs.worker_train_random_ratio,
+                rng=self.np_random,
+            )
             
             # [P1] 按工序技能需求强制执行工人覆盖保障
             # 原则: demand 绝不能改，必须通过采样保证人数 ≥ max_demand
@@ -492,7 +502,16 @@ class AirLineEnv_Graph(gym.Env):
             w_indices = np.array(list(selected))
             self.np_random.shuffle(w_indices)
         else:
-            self.num_workers = configs.n_w
+            self.num_workers = compute_worker_count(
+                self.num_tasks,
+                mode=configs.worker_scaling_mode,
+                base=configs.worker_base_count,
+                scale_coef=configs.worker_scale_coef,
+                alpha=configs.worker_scale_alpha,
+                min_count=configs.worker_min_count,
+                max_count=configs.worker_max_count,
+                random_ratio=0.0,
+            )
             w_indices = np.arange(self.num_workers)
             
         self.worker_efficiency = self.full_worker_efficiency[w_indices]

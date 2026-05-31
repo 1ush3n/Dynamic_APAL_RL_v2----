@@ -20,6 +20,14 @@ class Config:
     n_w_max: int = 100                   # 工人池总上限 (最大可配置的工人数量，固定池容量)
     n_w_min: int = 60                    # 每回合训练随机抽取的最小工人数 (Domain Randomization)
     n_w: int = 80                        # 每回合训练抽取的最大工人数，及验证(Eval)阶段固定的工人数
+    # --- 工人池次线性缩放 (Worker Pool Sub-linear Scaling) ---
+    worker_scaling_mode: str = "task_power"   # 缩放模式：fixed / task_power
+    worker_base_count: int = 40               # 缩放公式基数
+    worker_scale_coef: float = 2.4            # 缩放系数
+    worker_scale_alpha: float = 0.65          # 幂指数 (0 < alpha < 1)
+    worker_min_count: int = 40                # 下界
+    worker_max_count: int = 260               # 上界
+    worker_train_random_ratio: float = 0.10   # 训练时额外随机浮动比例 ±10%
     max_slots_per_station: int = 3       # 每站位同时执行的最大工序数（物理工位槽）
     
     # ------------------
@@ -352,6 +360,76 @@ def load_config_files(paths: list[str] | tuple[str, ...], target: Config | None 
         raise KeyError(f"配置文件包含未知字段: {unknown}")
     cfg.update_from_dict({key: value for key, value in merged.items() if hasattr(cfg, key)})
     return cfg
+
+
+def compute_batch_size_from_staircase(
+    num_tasks: int,
+    *,
+    staircase_path: str | Path | None = None,
+    default_batch_size: int = 32,
+) -> int:
+    """根据工序数从阶梯函数查找当前 GPU 的安全 batch_size。
+
+    阶梯数据位于 conf/hardware/batchsize_staircase.yaml，
+    由 tests/test_batchsize_calibration.py 标定生成。
+    """
+    if staircase_path is None:
+        staircase_path = Path(__file__).resolve().parent / "conf" / "hardware" / "batchsize_staircase.yaml"
+
+    path = Path(staircase_path)
+    if not path.exists():
+        return default_batch_size
+
+    try:
+        import yaml
+
+        with path.open("r", encoding="utf-8") as f:
+            data = yaml.safe_load(f)
+    except Exception:
+        return default_batch_size
+
+    levels = data.get("batchsize_staircase", [])
+    for level in levels:
+        if num_tasks <= level["max_tasks"]:
+            return int(level["batch_size"])
+
+    if levels:
+        return int(levels[-1]["batch_size"])
+    return default_batch_size
+
+
+def compute_worker_count(
+    num_tasks: int,
+    *,
+    mode: str = "task_power",
+    base: int = 40,
+    scale_coef: float = 2.4,
+    alpha: float = 0.65,
+    min_count: int = 40,
+    max_count: int = 260,
+    random_ratio: float = 0.0,
+    rng=None,
+) -> int:
+    """APAL 专属工人数次线性缩放（勿与 FJSP 通用公式混淆）。
+
+    target = base + scale_coef * num_tasks^alpha
+    clamp → [min_count, max_count]
+    训练时叠加 ±(random_ratio × target)
+    """
+    if mode == "fixed":
+        return int(base)
+
+    import numpy as np
+
+    target = base + scale_coef * (num_tasks ** alpha)
+    target = max(min_count, min(max_count, target))
+
+    if random_ratio > 0 and rng is not None:
+        target = target * (1.0 + rng.uniform(-random_ratio, random_ratio))
+        target = max(min_count, min(max_count, target))
+
+    return max(1, int(round(target)))
+
 
 # 全局单例实例化，保持向下兼容
 configs = Config()

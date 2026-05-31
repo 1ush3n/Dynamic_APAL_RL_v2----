@@ -8,6 +8,7 @@ if omp_threads:
         os.environ["OMP_NUM_THREADS"] = "1"
 
 import time
+import threading
 import sys
 import io
 import traceback
@@ -32,7 +33,7 @@ from datetime import datetime
 from environment import AirLineEnv_Graph
 from models.hb_gat_pn import HBGATPN
 from ppo_agent import PPOAgent
-from configs import configs, load_config_files
+from configs import configs, compute_batch_size_from_staircase, load_config_files
 import pandas as pd
 from baselines.heuristic.baseline_ga import GeneticAlgorithmScheduler
 from utils.visualization import plot_gantt
@@ -225,6 +226,73 @@ def set_seed(seed=42):
     random.seed(seed)
     torch.backends.cudnn.deterministic = True
     torch.backends.cudnn.benchmark = False
+
+
+class RolloutHeartbeat:
+    """训练采样阶段的轻量心跳，用于定位长时间无输出时卡住的阶段。"""
+
+    def __init__(self, episode: int, num_envs: int, interval_sec: float = 30.0):
+        self.episode = int(episode)
+        self.num_envs = int(num_envs)
+        self.interval_sec = float(interval_sec)
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        now = time.perf_counter()
+        self.state = {
+            "stage": "episode_start",
+            "step": 0,
+            "active": 0,
+            "done": 0,
+            "last_step_ms": 0.0,
+            "stage_since": now,
+            "last_print": now,
+        }
+
+    def start(self) -> None:
+        if self.interval_sec <= 0:
+            return
+        self._thread = threading.Thread(target=self._run, name=f"rollout-heartbeat-{self.episode}", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+
+    def update(
+        self,
+        stage: str,
+        step: int | None = None,
+        active: int | None = None,
+        done: int | None = None,
+        last_step_ms: float | None = None,
+    ) -> None:
+        now = time.perf_counter()
+        self.state["stage"] = stage
+        if step is not None:
+            self.state["step"] = int(step)
+        if active is not None:
+            self.state["active"] = int(active)
+        if done is not None:
+            self.state["done"] = int(done)
+        if last_step_ms is not None:
+            self.state["last_step_ms"] = float(last_step_ms)
+        self.state["stage_since"] = now
+
+    def _run(self) -> None:
+        while not self._stop_event.wait(min(5.0, max(1.0, self.interval_sec / 3.0))):
+            now = time.perf_counter()
+            if now - float(self.state["last_print"]) < self.interval_sec:
+                continue
+            self.state["last_print"] = now
+            stage_elapsed = now - float(self.state["stage_since"])
+            print(
+                f"[RolloutHeartbeat] ep={self.episode} stage={self.state['stage']} "
+                f"step={self.state['step']} active={self.state['active']}/{self.num_envs} "
+                f"done={self.state['done']}/{self.num_envs} "
+                f"stage_elapsed={stage_elapsed:.1f}s last_step={self.state['last_step_ms']:.1f}ms",
+                flush=True,
+            )
 
 # ---------------------------------------------------------------------------
 # 经验回放缓冲区 (Memory Buffer)
@@ -970,10 +1038,12 @@ def train(args):
         start_method = getattr(configs, 'vector_env_start_method', 'auto')
         if start_method == "auto":
             start_method = "fork" if plat == "Linux" else "spawn"
+        worker_threads = getattr(configs, 'vector_env_worker_threads', 'auto')
+        print(f"VectorEnv worker_threads 配置: {worker_threads}")
         print(f"初始化 DPPO 向量化环境，并行数量: {num_envs} (平台: {plat}, start_method: {start_method})")
         from utils.vector_env import EnvCreator
         make_env = EnvCreator(str(train_dir), seed_offset=42)
-        vec_env = VectorEnv(make_env, num_envs=num_envs, start_method=start_method)
+        vec_env = VectorEnv(make_env, num_envs=num_envs, start_method=start_method, worker_threads=worker_threads)
         env = vec_env.envs[0] # 保留一个env引用用于 fallback 和 属性查询
         
         # [Validation] 验证环境：绑定单一的稳定基准图，防止评估基准浮动
@@ -1106,6 +1176,12 @@ def train(args):
               f"shadow_mask_verify={getattr(configs, 'enable_shadow_mask_verification', False)}")
         
         for ep in range(start_episode, configs.max_episodes + 1):
+            heartbeat = RolloutHeartbeat(
+                episode=ep,
+                num_envs=num_envs,
+                interval_sec=float(getattr(configs, 'rollout_heartbeat_interval_sec', 30.0)),
+            )
+            heartbeat.start()
             
             agent.policy.train()
             current_temp = configs.sample_temperature
@@ -1113,8 +1189,10 @@ def train(args):
             curr_curriculum_episodes = configs.curriculum_episodes
             apply_noise = configs.randomize_durations if ep > curr_curriculum_episodes else False
                 
+            heartbeat.update("reset_all", step=0, active=0, done=0)
             states = vec_env.reset_all(randomize_duration=apply_noise, randomize_workers=apply_noise)
             dones = [False] * num_envs
+            heartbeat.update("rollout_start", step=0, active=num_envs, done=0)
             ep_rewards = [0.0] * num_envs
             
             # 为每个环境维护独立的轨迹细节
@@ -1132,6 +1210,7 @@ def train(args):
             prof_mask_cum = prof_select_cum = prof_snapshot_cum = prof_step_cum = 0.0
             prof_deadlock_cum = 0.0
             prof_step_count = 0
+            last_rollout_step_ms = 0.0
             apal_diag_sums = {
                 "schedulable_tasks": 0.0,
                 "avg_worker_wait_h": 0.0,
@@ -1164,6 +1243,13 @@ def train(args):
                     break
                 
                 prof_mask_t0 = time.perf_counter() if use_profiler else 0.0
+                heartbeat.update(
+                    "get_masks_and_snapshots_all" if use_fast_path else "get_masks_all",
+                    step=t,
+                    active=sum(1 for d in dones if not d),
+                    done=sum(1 for d in dones if d),
+                    last_step_ms=last_rollout_step_ms,
+                )
                     
                 rollout_snapshots = None
                 if use_fast_path:
@@ -1177,6 +1263,7 @@ def train(args):
                 
                 # Check deadlocks
                 prof_dead_t0 = time.perf_counter() if use_profiler else 0.0
+                heartbeat.update("deadlock_check", step=t, active=len(active_indices), done=num_envs - len(active_indices))
                 for i in active_indices:
                     t_mask, s_mask, w_mask = masks_list[i]
                     if t_mask.all():
@@ -1255,6 +1342,7 @@ def train(args):
                 active_mask_worker = [masks_list[i][2] for i in active_indices]
                 
                 prof_select_t0 = time.perf_counter() if use_profiler else 0.0
+                heartbeat.update("select_actions_batch", step=t, active=len(active_indices), done=num_envs - len(active_indices))
                 batch_results = select_actions_batch_compat(
                     agent,
                     obs_list=active_obs,
@@ -1315,6 +1403,7 @@ def train(args):
                 
                 # Parallel Step
                 prof_step_t0 = time.perf_counter() if use_profiler else 0.0
+                heartbeat.update("step_snapshot_all" if use_fast_path else "step_all", step=t, active=len(active_indices), done=num_envs - len(active_indices))
                 if use_fast_path:
                     next_snapshots, step_rewards, step_dones, infos = vec_env.step_snapshot_all(actions)
                     next_states = list(states)
@@ -1326,6 +1415,7 @@ def train(args):
                 if use_profiler:
                     prof_step_cum += time.perf_counter() - prof_step_t0
                     prof_step_count += 1
+                last_rollout_step_ms = (time.perf_counter() - prof_step_t0) * 1000.0
                 
                 for i in active_indices:
                     if actions[i] is not None:
@@ -1345,6 +1435,7 @@ def train(args):
                         reward_diag_count += 1
             
             # Episode Summary
+            heartbeat.update("episode_summary", step=t if 't' in locals() else 0, active=sum(1 for d in dones if not d), done=sum(1 for d in dones if d), last_step_ms=last_rollout_step_ms)
             avg_reward = sum(ep_rewards) / num_envs
             
             makespans = []
@@ -1434,6 +1525,8 @@ def train(args):
             # PPO 更新
             if ep % update_every_episodes == 0:
                 try:
+                    heartbeat.update("ppo_update", step=max_steps, active=0, done=sum(1 for d in dones if d))
+                    agent.batch_size = compute_batch_size_from_staircase(env.num_tasks)
                     metrics = agent.update(memory, vec_env.envs[0], current_ep=ep)
                     
                     if not getattr(agent, 'use_schedule_free', getattr(configs, 'use_schedule_free', False)):
@@ -1472,12 +1565,15 @@ def train(args):
                     if len(env.dataset_pool) > 1:
                         import random
                         next_idx = random.randint(0, len(env.dataset_pool) - 1)
+                        heartbeat.update("switch_dataset_all", step=max_steps, active=0, done=sum(1 for d in dones if d))
                         vec_env.switch_dataset_all(next_idx)
                         print(f"      🔄 [Alternating Training] 已切图至: {env.dataset_pool[next_idx]['file_path']} (Nodes: {env.num_tasks})")
                 
             # 定期评估与保存
               # [Validation Strategy]
             if ep % configs.eval_freq == 0:
+                print(f"[Eval] start ep={ep}", flush=True)
+                heartbeat.update("eval_start", step=max_steps, active=0, done=sum(1 for d in dones if d))
                 if getattr(configs, "enable_reschedule_mode", False):
                     makespan, balance, eval_reward, best_sch, eval_duration, w_util, s_util = evaluate_reschedule_model(
                         eval_env,
@@ -1498,6 +1594,8 @@ def train(args):
                         current_ep=ep,
                     )
                     res_metrics = {}
+                heartbeat.update("eval_summary", step=max_steps, active=0, done=sum(1 for d in dones if d))
+                print(f"[Eval] done ep={ep}", flush=True)
                 
                 reporter.add_record(ep, makespan, balance, w_util, s_util, best_sch, eval_reward)
                 
@@ -1641,6 +1739,7 @@ def train(args):
                 # 生成阶段性报告
                 if ep > 0 and ep % getattr(configs, 'generate_report_every_episodes', 100) == 0:
                     reporter.generate_report(current_ep=ep, metrics_dict=last_metrics)
+            heartbeat.stop()
         # =======================================================================
         # 6. 训练结束 - 终局性能测评与基线对比 (End of Training Evaluation)
         # =======================================================================

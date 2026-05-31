@@ -7,6 +7,13 @@ env:
   n_w_max: 100
   n_w_min: 60
   n_w: 80
+  worker_scaling_mode: task_power
+  worker_base_count: 40
+  worker_scale_coef: 2.4
+  worker_scale_alpha: 0.65
+  worker_min_count: 40
+  worker_max_count: 260
+  worker_train_random_ratio: 0.10
   max_slots_per_station: 3
   randomize_durations: true
   dur_random_range: 0.2
