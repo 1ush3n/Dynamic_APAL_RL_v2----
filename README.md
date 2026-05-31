@@ -112,6 +112,8 @@ Dynamic_APAL_RL_v1/
 
 ## 实验与训练启动方法
 
+> 配置重构说明：新的训练体系从 `conf/experiment/*.yaml` 读取分场景配置，并由 `apal_config/` 负责 YAML 合并、未知字段检查和实验路径解析。`configs.py` 当前仅作为迁移期兼容入口，后续会在核心模块全部显式接收配置对象后删除。
+
 以下命令均默认在项目根目录执行。Windows 本机请优先使用 `rag_env` 的解释器：
 
 ```powershell
@@ -302,3 +304,23 @@ python scripts/evaluate_reschedule_model.py \
   --model_path checkpoints/reschedule_task_delay/bestmodel/best_model.pth \
   --num_runs 3 \
   --output_dir results/reschedule_ppo_eval
+
+### 9. 重调度偏差可视化
+
+用于把 baseline 初始计划与 PPO 重调度结果画在同一张图中，并导出逐任务偏差明细。
+
+```bash
+python scripts/visualize_reschedule_comparison.py \
+  --config conf/experiment/reschedule_task_delay.yaml \
+  --model_path checkpoints/reschedule_task_delay/bestmodel/best_model.pth \
+  --scenario_id eval_000 \
+  --output_dir results/reschedule_visual
+```
+
+主要输出：
+- `results/reschedule_visual/eval_000_baseline_vs_reschedule.png`
+- `results/reschedule_visual/eval_000_reschedule_schedule.csv`
+- `results/reschedule_visual/eval_000_diff.csv`
+- `results/reschedule_visual/comparison_summary.csv`
+
+图中 baseline 位于上方，reschedule 位于下方；蓝色虚线表示重调度触发时刻，黑色虚线表示 baseline takt，红色线表示重调度 makespan。

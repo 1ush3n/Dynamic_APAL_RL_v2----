@@ -774,6 +774,7 @@ class PPOAgent:
         # Attach targets to Data objects for Batching
         enable_gpu_batch = getattr(configs, 'enable_gpu_batch_rebuild', False) and env is not None
         N_samples = len(memory.states)
+        update_batch_size = max(1, int(self.batch_size))
         gpu_rebuild_fallback_count = 0
         gpu_rebuild_fallback_messages = []
 
@@ -851,12 +852,12 @@ class PPOAgent:
             
             import os
             num_workers = 0 if os.name == 'nt' else 4
-            loader = DataLoader(rebuilt_states, batch_size=self.batch_size, shuffle=True, num_workers=num_workers, pin_memory=True)
+            loader = DataLoader(rebuilt_states, batch_size=update_batch_size, shuffle=True, num_workers=num_workers, pin_memory=True)
             num_batches = len(loader)
-            print(f"PPO Update: BatchSize={self.batch_size}, Total Batches={num_batches} (CPU DataLoader)")
+            print(f"PPO Update: BatchSize={update_batch_size}, Total Batches={num_batches} (CPU DataLoader)")
         else:
-            num_batches = (N_samples + self.batch_size - 1) // self.batch_size
-            print(f"PPO Update: BatchSize={self.batch_size}, Total Batches={num_batches} (GPU In-place Rebuild)")
+            num_batches = (N_samples + update_batch_size - 1) // update_batch_size
+            print(f"PPO Update: BatchSize={update_batch_size}, Total Batches={num_batches} (GPU In-place Rebuild)")
         
         # 3. PPO Optimization Loop
         avg_loss = 0
@@ -901,8 +902,8 @@ class PPOAgent:
                 
             for step_idx, item in enumerate(step_items):
                 if enable_gpu_batch:
-                    start_idx = item * self.batch_size
-                    end_idx = min(start_idx + self.batch_size, N_samples)
+                    start_idx = item * update_batch_size
+                    end_idx = min(start_idx + update_batch_size, N_samples)
                     batch_idx = shuffled_indices[start_idx:end_idx]
                     snapshots_batch = [memory.states[idx] for idx in batch_idx]
                     
@@ -1244,6 +1245,7 @@ class PPOAgent:
             'Train/ActorLearningRate': self.optimizer.param_groups[0]['lr'],
             'Train/CriticLearningRate': self.optimizer.param_groups[1]['lr'] if len(self.optimizer.param_groups) > 1 else self.optimizer.param_groups[0]['lr'],
             'Train/ScheduleFreeEnabled': 1.0 if self.use_schedule_free else 0.0,
+            'Train/UpdateBatchSize': float(update_batch_size),
             'Memory/Allocated_GB': memory_snapshot['allocated_gb'],
             'Memory/Reserved_GB': memory_snapshot['reserved_gb'],
         }

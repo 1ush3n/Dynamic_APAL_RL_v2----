@@ -152,6 +152,7 @@ class Config:
     enable_rollout_profiler: bool = True        # 是否开启 Rollout 计时分析器
     rollout_profile_interval: int = 10           # 每 N 个 episode 记录一次性能指标到 TensorBoard
     rollout_profile_cuda_sync: bool = False      # Profiler 中是否强制 CUDA 同步计时（训练时关闭以免拖慢速度）
+    rollout_heartbeat_interval_sec: float = 30.0 # Rollout 阶段长时间无输出时的终端心跳间隔
     
     c_entropy: float = 0.0002                
     c_entropy_end: float = 0.00005            
@@ -190,6 +191,7 @@ class Config:
     num_envs_linux: int = 8                 # Linux 服务器默认并行环境数
     num_envs_windows: int = 2               # Windows 本机默认并行环境数（低显存）
     vector_env_start_method: str = "auto"   # 多进程启动方式: "auto" / "spawn" / "forkserver"
+    vector_env_worker_threads: str = "auto" # 每个 VectorEnv worker 的 CPU 线程数；auto=总核心数//环境数
 
     # ------------------
     # 日志与监控 (Logging)
@@ -232,6 +234,11 @@ def _parse_yaml_scalar(value: str) -> Any:
         return lower == "true"
     if lower in {"null", "none"}:
         return None
+    if text.startswith("[") and text.endswith("]"):
+        inner = text[1:-1].strip()
+        if not inner:
+            return []
+        return [_parse_yaml_scalar(item.strip()) for item in inner.split(",")]
     try:
         if any(ch in text for ch in [".", "e", "E"]):
             return float(text)
